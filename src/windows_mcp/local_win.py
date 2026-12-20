@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import ctypes
+import functools
 import getpass
 import hashlib
 import json
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 MAX_BATCH_FILES = 50
 MAX_BATCH_TOTAL_BYTES = 20 * 1024 * 1024
 FILE_ATTRIBUTE_HIDDEN = 0x2
+_WARM_READY_MARKER = b"__WINMCP_WARM_READY__"
 
 
 def _is_admin() -> bool:
@@ -35,6 +37,43 @@ def _is_admin() -> bool:
         except (AttributeError, OSError):
             return False
     return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+@functools.lru_cache(maxsize=1)
+def _static_host_info() -> dict[str, Any]:
+    """Cache immutable host metadata to avoid repeated WMI/PATH lookups."""
+    return {
+        "hostname": platform.node(),
+        "user": getpass.getuser(),
+        "is_admin": _is_admin(),
+        "platform": sys.platform,
+        "os": platform.platform(),
+        "release": platform.release(),
+        "version": platform.version(),
+        "architecture": platform.machine(),
+        "python_version": platform.python_version(),
+        "available_shells": {
+            "powershell": shutil.which("powershell.exe") or shutil.which("powershell"),
+            "pwsh": shutil.which("pwsh") or shutil.which("pwsh.exe"),
+            "cmd": shutil.which("cmd.exe") or shutil.which("cmd"),
+        },
+    }
+
+
+@functools.lru_cache(maxsize=8)
+def _resolve_shell_executable(chosen: str) -> str:
+    if chosen == "cmd":
+        return shutil.which("cmd.exe") or shutil.which("cmd") or "cmd.exe"
+    if chosen == "pwsh":
+        pwsh = shutil.which("pwsh") or shutil.which("pwsh.exe")
+        if pwsh:
+            return pwsh
+    return (
+        shutil.which("powershell.exe")
+        or shutil.which("powershell")
+        or shutil.which("pwsh")
+        or "powershell.exe"
+    )
 
 
 def _resolve_path(raw_path: str, settings: Settings) -> Path:
@@ -75,6 +114,7 @@ def encode_powershell_command(command: str) -> str:
         "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        "$ProgressPreference = 'SilentlyContinue'; "
         + command
     )
     return base64.b64encode(wrapped.encode("utf-16-le")).decode("ascii")
@@ -86,22 +126,12 @@ def build_shell_argv(command: str, shell: str) -> list[str]:
     if chosen not in VALID_SHELLS:
         raise ValueError(f"shell must be one of: {', '.join(VALID_SHELLS)}.")
 
+    exe = _resolve_shell_executable(chosen)
     if chosen == "cmd":
-        cmd_exe = shutil.which("cmd.exe") or shutil.which("cmd") or "cmd.exe"
-        return [cmd_exe, "/d", "/s", "/c", command]
+        return [exe, "/d", "/s", "/c", command]
 
     encoded = encode_powershell_command(command)
-    if chosen == "pwsh":
-        pwsh = shutil.which("pwsh") or shutil.which("pwsh.exe")
-        if pwsh:
-            return [pwsh, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
-    ps = (
-        shutil.which("powershell.exe")
-        or shutil.which("powershell")
-        or shutil.which("pwsh")
-        or "powershell.exe"
-    )
-    return [ps, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+    return [exe, "-NoProfile", "-NoLogo", "-NonInteractive", "-EncodedCommand", encoded]
 
 
 def _append_audit(path: Path, event: dict[str, Any]) -> bool:
@@ -157,27 +187,188 @@ async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
         pass
 
 
-async def get_local_pc_info(*, settings: Settings) -> dict[str, Any]:
-    """Return host, Windows OS, user, elevation status, available shells, and disk info."""
+async def _terminate_and_close(process: asyncio.subprocess.Process) -> None:
+    if process.stdin is not None:
+        try:
+            process.stdin.close()
+        except Exception:
+            pass
+    await _kill_process_tree(process)
+    try:
+        await asyncio.wait_for(process.wait(), timeout=3)
+    except (TimeoutError, OSError):
+        pass
+    transport = getattr(process, "_transport", None)
+    if transport is not None:
+        try:
+            transport.close()
+        except Exception:
+            pass
+
+
+class _WarmPowerShellPool:
+    """Maintains one pre-booted standby PowerShell process per shell flavor.
+
+    Each command still runs in a dedicated one-shot process (full isolation,
+    clean stdout/stderr EOF, exact exit code, safe tree-kill on timeout), while
+    shifting the ~500 ms CLR/.NET PowerShell startup off the request path.
+    """
+
+    def __init__(self) -> None:
+        self._standby: dict[
+            str, tuple[asyncio.AbstractEventLoop, asyncio.subprocess.Process, str]
+        ] = {}
+        self._refilling: dict[str, asyncio.Task[None]] = {}
+
+    async def _boot_standby(self, chosen: str, exe: str) -> asyncio.subprocess.Process | None:
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                exe,
+                "-NoProfile",
+                "-NoLogo",
+                "-NonInteractive",
+                "-Command",
+                "-",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            assert proc.stdin is not None
+            assert proc.stdout is not None
+            init_line = (
+                "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                "$ProgressPreference = 'SilentlyContinue'; "
+                "Write-Output '__WINMCP_WARM_READY__'\n"
+            ).encode("ascii")
+            proc.stdin.write(init_line)
+            await proc.stdin.drain()
+
+            async def _wait_ready() -> bool:
+                assert proc.stdout is not None
+                while True:
+                    line = await proc.stdout.readline()
+                    if not line:
+                        return False
+                    if _WARM_READY_MARKER in line:
+                        return True
+
+            ready = await asyncio.wait_for(_wait_ready(), timeout=15)
+            if not ready or proc.returncode is not None:
+                await _terminate_and_close(proc)
+                return None
+            return proc
+        except asyncio.CancelledError:
+            if proc is not None:
+                await _terminate_and_close(proc)
+            raise
+        except Exception:
+            if proc is not None:
+                await _terminate_and_close(proc)
+            logger.debug("Could not pre-warm %s standby shell.", chosen, exc_info=True)
+            return None
+
+    async def _refill(self, chosen: str, exe: str) -> None:
+        loop = asyncio.get_running_loop()
+        proc = await self._boot_standby(chosen, exe)
+        if proc is None:
+            return
+        existing = self._standby.get(chosen)
+        if existing is not None and existing[0] is loop and existing[1].returncode is None:
+            await _terminate_and_close(proc)
+            return
+        self._standby[chosen] = (loop, proc, exe)
+
+    def schedule_refill(self, chosen: str, exe: str) -> None:
+        if sys.platform != "win32" or chosen not in ("powershell", "pwsh"):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        existing = self._standby.get(chosen)
+        if existing is not None and existing[0] is loop and existing[1].returncode is None:
+            return
+        task = self._refilling.get(chosen)
+        if task is not None and not task.done():
+            return
+        self._refilling[chosen] = loop.create_task(self._refill(chosen, exe))
+
+    def acquire(self, chosen: str, exe: str) -> asyncio.subprocess.Process | None:
+        if sys.platform != "win32" or chosen not in ("powershell", "pwsh"):
+            return None
+        loop = asyncio.get_running_loop()
+        entry = self._standby.pop(chosen, None)
+        self.schedule_refill(chosen, exe)
+        if entry is None:
+            return None
+        entry_loop, proc, entry_exe = entry
+        if entry_loop is loop and entry_exe == exe and proc.returncode is None:
+            return proc
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        return None
+
+    async def shutdown(self) -> None:
+        tasks = list(self._refilling.values())
+        self._refilling.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        entries = list(self._standby.values())
+        self._standby.clear()
+        for _, proc, _ in entries:
+            await _terminate_and_close(proc)
+
+
+_WARM_POOL = _WarmPowerShellPool()
+
+
+def prewarm_default_shell(settings: Settings) -> None:
+    """Kick off background warmup for the default PowerShell flavor."""
+    if sys.platform == "win32" and settings.default_shell in ("powershell", "pwsh"):
+        exe = _resolve_shell_executable(settings.default_shell)
+        _WARM_POOL.schedule_refill(settings.default_shell, exe)
+
+
+async def shutdown_warm_shells() -> None:
+    """Terminate any idle pre-warmed standby shell processes."""
+    await _WARM_POOL.shutdown()
+
+
+def _build_warm_powershell_dispatch(command: str, cwd: Path) -> bytes:
+    """Encode cwd + command safely as a single ASCII dispatch line for a warm shell."""
+    cwd_b64 = base64.b64encode(str(cwd).encode("utf-8")).decode("ascii")
+    cmd_b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
+    script = (
+        f"Set-Location -LiteralPath ([System.Text.Encoding]::UTF8.GetString("
+        f"[System.Convert]::FromBase64String('{cwd_b64}'))); "
+        f"$global:LASTEXITCODE = 0; $Error.Clear(); "
+        f"& ([ScriptBlock]::Create([System.Text.Encoding]::UTF8.GetString("
+        f"[System.Convert]::FromBase64String('{cmd_b64}')))); "
+        f"if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} "
+        f"elseif (-not $?) {{ exit 1 }} "
+        f"else {{ exit 0 }}\n"
+    )
+    return script.encode("ascii")
+
+
+def _get_local_pc_info_sync(settings: Settings) -> dict[str, Any]:
+    static = _static_host_info()
     cwd = settings.default_working_directory.resolve()
     disk_target = cwd if cwd.exists() else Path.home()
     usage = shutil.disk_usage(disk_target)
     return {
-        "hostname": platform.node(),
-        "user": getpass.getuser(),
-        "is_admin": _is_admin(),
-        "platform": sys.platform,
-        "os": platform.platform(),
-        "release": platform.release(),
-        "version": platform.version(),
-        "architecture": platform.machine(),
-        "python_version": platform.python_version(),
+        **static,
         "default_shell": settings.default_shell,
-        "available_shells": {
-            "powershell": shutil.which("powershell.exe") or shutil.which("powershell"),
-            "pwsh": shutil.which("pwsh") or shutil.which("pwsh.exe"),
-            "cmd": shutil.which("cmd.exe") or shutil.which("cmd"),
-        },
         "default_working_directory": str(cwd),
         "allowed_roots": [str(root) for root in settings.allowed_roots],
         "disk": {
@@ -187,6 +378,11 @@ async def get_local_pc_info(*, settings: Settings) -> dict[str, Any]:
             "free_gb": round(usage.free / (1024**3), 2),
         },
     }
+
+
+async def get_local_pc_info(*, settings: Settings) -> dict[str, Any]:
+    """Return host, Windows OS, user, elevation status, available shells, and disk info."""
+    return await asyncio.to_thread(_get_local_pc_info_sync, settings)
 
 
 async def execute_windows_command(
@@ -215,7 +411,9 @@ async def execute_windows_command(
         raise ValueError(f"working_directory does not exist or is not a directory: {cwd}")
 
     chosen_shell = (shell or settings.default_shell).strip().lower()
-    argv = build_shell_argv(command, chosen_shell)
+    if chosen_shell not in VALID_SHELLS:
+        raise ValueError(f"shell must be one of: {', '.join(VALID_SHELLS)}.")
+
     command_hash = hashlib.sha256(command.encode("utf-8")).hexdigest()
     started = time.monotonic()
     budget: dict[str, Any] = {
@@ -223,12 +421,24 @@ async def execute_windows_command(
         "truncated": False,
     }
 
-    process = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=str(cwd),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    exe = _resolve_shell_executable(chosen_shell)
+    process = _WARM_POOL.acquire(chosen_shell, exe)
+    if process is not None:
+        assert process.stdin is not None
+        process.stdin.write(_build_warm_powershell_dispatch(command, cwd))
+        await process.stdin.drain()
+        process.stdin.close()
+        shell_basename = os.path.basename(exe)
+    else:
+        argv = build_shell_argv(command, chosen_shell)
+        shell_basename = os.path.basename(argv[0])
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
     assert process.stdout is not None
     assert process.stderr is not None
 
@@ -254,12 +464,14 @@ async def execute_windows_command(
     stderr_bytes, stderr_total = await stderr_task
     duration = round(time.monotonic() - started, 3)
 
-    audit_logged = _append_audit(
+    static = _static_host_info()
+    audit_logged = await asyncio.to_thread(
+        _append_audit,
         settings.command_audit_log,
         {
             "timestamp": datetime.now(UTC).isoformat(),
-            "host": platform.node(),
-            "user": getpass.getuser(),
+            "host": static["hostname"],
+            "user": static["user"],
             "shell": chosen_shell,
             "working_directory": str(cwd),
             "command_sha256": command_hash,
@@ -273,8 +485,8 @@ async def execute_windows_command(
     )
 
     return {
-        "host": platform.node(),
-        "shell": os.path.basename(argv[0]),
+        "host": static["hostname"],
+        "shell": shell_basename,
         "working_directory": str(cwd),
         "exit_code": process.returncode,
         "stdout": stdout_bytes.decode("utf-8", errors="replace"),
@@ -287,9 +499,7 @@ async def execute_windows_command(
     }
 
 
-async def read_local_file(
-    path: str, *, max_bytes: int, settings: Settings
-) -> dict[str, Any]:
+def _read_local_file_sync(path: str, max_bytes: int, settings: Settings) -> dict[str, Any]:
     if not 1 <= max_bytes <= settings.max_file_bytes:
         raise ValueError(f"max_bytes must be between 1 and {settings.max_file_bytes}.")
     target = _resolve_path(path, settings)
@@ -306,6 +516,12 @@ async def read_local_file(
         "file_size": size,
         "truncated": truncated,
     }
+
+
+async def read_local_file(
+    path: str, *, max_bytes: int, settings: Settings
+) -> dict[str, Any]:
+    return await asyncio.to_thread(_read_local_file_sync, path, max_bytes, settings)
 
 
 def _atomic_write_bytes(target: Path, data: bytes, *, create_parents: bool) -> None:
@@ -326,10 +542,9 @@ def _atomic_write_bytes(target: Path, data: bytes, *, create_parents: bool) -> N
         raise
 
 
-async def write_local_file(
+def _write_local_file_sync(
     path: str,
     content: str,
-    *,
     create_parents: bool,
     settings: Settings,
 ) -> dict[str, Any]:
@@ -345,9 +560,20 @@ async def write_local_file(
     }
 
 
-async def write_local_files(
-    files: list[dict[str, Any]],
+async def write_local_file(
+    path: str,
+    content: str,
     *,
+    create_parents: bool,
+    settings: Settings,
+) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        _write_local_file_sync, path, content, create_parents, settings
+    )
+
+
+def _write_local_files_sync(
+    files: list[dict[str, Any]],
     create_parents: bool,
     settings: Settings,
 ) -> dict[str, Any]:
@@ -442,9 +668,19 @@ async def write_local_files(
     }
 
 
-async def list_local_directory(
-    path: str,
+async def write_local_files(
+    files: list[dict[str, Any]],
     *,
+    create_parents: bool,
+    settings: Settings,
+) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        _write_local_files_sync, files, create_parents, settings
+    )
+
+
+def _list_local_directory_sync(
+    path: str,
     include_hidden: bool,
     limit: int,
     settings: Settings,
@@ -487,7 +723,19 @@ async def list_local_directory(
     }
 
 
-async def get_local_file_info(path: str, *, settings: Settings) -> dict[str, Any]:
+async def list_local_directory(
+    path: str,
+    *,
+    include_hidden: bool,
+    limit: int,
+    settings: Settings,
+) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        _list_local_directory_sync, path, include_hidden, limit, settings
+    )
+
+
+def _get_local_file_info_sync(path: str, settings: Settings) -> dict[str, Any]:
     target = _resolve_path(path, settings)
     st = target.lstat()
     return {
@@ -498,3 +746,7 @@ async def get_local_file_info(path: str, *, settings: Settings) -> dict[str, Any
         "created_at": int(st.st_ctime),
         "modified_at": int(st.st_mtime),
     }
+
+
+async def get_local_file_info(path: str, *, settings: Settings) -> dict[str, Any]:
+    return await asyncio.to_thread(_get_local_file_info_sync, path, settings)

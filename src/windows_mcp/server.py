@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import uvicorn
@@ -24,7 +25,9 @@ from .local_win import (
     get_local_file_info,
     get_local_pc_info,
     list_local_directory,
+    prewarm_default_shell,
     read_local_file,
+    shutdown_warm_shells,
     write_local_file,
     write_local_files,
 )
@@ -216,6 +219,18 @@ def build_oauth_app(settings: Settings, security: TransportSecuritySettings) -> 
             )
             break
 
+    original_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def _lifespan(starlette_app: Any) -> AsyncIterator[Any]:
+        async with original_lifespan(starlette_app) as state:
+            prewarm_default_shell(settings)
+            try:
+                yield state
+            finally:
+                await shutdown_warm_shells()
+
+    app.router.lifespan_context = _lifespan
     return app
 
 
@@ -254,6 +269,7 @@ def main() -> None:
         host=settings.mcp_host,
         port=settings.mcp_port,
         log_level=settings.log_level.lower(),
+        timeout_keep_alive=75,
     )
 
 

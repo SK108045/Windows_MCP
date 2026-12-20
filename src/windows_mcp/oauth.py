@@ -47,6 +47,8 @@ MAX_PENDING = 200
 # After this many wrong passphrases inside the window, the login page locks for everyone.
 MAX_FAILED_LOGINS = 5
 LOCKOUT_WINDOW_SECONDS = 900
+ACCESS_TOKEN_CACHE_TTL_SECONDS = 60.0
+ACCESS_TOKEN_CACHE_MAX_SIZE = 256
 
 GOOGLE_CALLBACK_HOSTS = frozenset(
     {
@@ -93,9 +95,12 @@ class OwnerOAuthProvider:
         self.access_token_ttl = access_token_ttl
         self.refresh_token_ttl = refresh_token_ttl
         self._failed_logins: deque[float] = deque()
+        self._access_token_cache: dict[str, tuple[AccessToken, float]] = {}
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS oauth_clients (
@@ -132,6 +137,7 @@ class OwnerOAuthProvider:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.db_path, timeout=10)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 10000")
         return connection
 
     def _purge_expired(self, db: sqlite3.Connection) -> None:
@@ -457,6 +463,7 @@ class OwnerOAuthProvider:
         granted = scopes or refresh_token.scopes
         if not set(granted).issubset(set(refresh_token.scopes)):
             raise TokenError("invalid_scope", "Cannot widen the original scope.")
+        self._access_token_cache.clear()
         with closing(self._connect()) as db, db:
             row = db.execute(
                 "SELECT pair_id FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh' "
@@ -511,15 +518,24 @@ class OwnerOAuthProvider:
             )
 
     async def load_access_token(self, token: str) -> AccessToken | None:
+        token_hash = _hash(token)
+        now = time.time()
+        cached = self._access_token_cache.get(token_hash)
+        if cached is not None:
+            cached_token, cache_until = cached
+            if cache_until > now:
+                return cached_token
+            self._access_token_cache.pop(token_hash, None)
+
         with closing(self._connect()) as db:
             row = db.execute(
                 "SELECT client_id, scopes_json, resource, expires_at FROM oauth_tokens "
                 "WHERE token_hash = ? AND kind = 'access'",
-                (_hash(token),),
+                (token_hash,),
             ).fetchone()
-        if row is None or row["expires_at"] < time.time():
+        if row is None or row["expires_at"] < now:
             return None
-        return AccessToken(
+        access_token = AccessToken(
             token=token,
             client_id=row["client_id"],
             scopes=json.loads(row["scopes_json"]),
@@ -527,8 +543,16 @@ class OwnerOAuthProvider:
             resource=row["resource"],
             subject=OWNER_SUBJECT,
         )
+        if len(self._access_token_cache) >= ACCESS_TOKEN_CACHE_MAX_SIZE:
+            self._access_token_cache.clear()
+        self._access_token_cache[token_hash] = (
+            access_token,
+            min(float(row["expires_at"]), now + ACCESS_TOKEN_CACHE_TTL_SECONDS),
+        )
+        return access_token
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+        self._access_token_cache.clear()
         with closing(self._connect()) as db, db:
             row = db.execute(
                 "SELECT pair_id FROM oauth_tokens WHERE token_hash = ?", (_hash(token.token),)
