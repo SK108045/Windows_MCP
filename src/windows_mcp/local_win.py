@@ -1,0 +1,500 @@
+"""Local Windows terminal execution and filesystem operations."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import ctypes
+import getpass
+import hashlib
+import json
+import logging
+import os
+import platform
+import shutil
+import stat
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from .config import VALID_SHELLS, Settings
+
+logger = logging.getLogger(__name__)
+
+MAX_BATCH_FILES = 50
+MAX_BATCH_TOTAL_BYTES = 20 * 1024 * 1024
+FILE_ATTRIBUTE_HIDDEN = 0x2
+
+
+def _is_admin() -> bool:
+    if sys.platform == "win32":
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except (AttributeError, OSError):
+            return False
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _resolve_path(raw_path: str, settings: Settings) -> Path:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError("path is required.")
+    if "\0" in raw_path:
+        raise ValueError("path cannot contain a null byte.")
+    resolved = Path(os.path.expandvars(raw_path.strip())).expanduser().resolve()
+    if settings.allowed_roots:
+        if not any(resolved.is_relative_to(root) for root in settings.allowed_roots):
+            allowed = ", ".join(str(root) for root in settings.allowed_roots)
+            raise PermissionError(
+                f"Path {resolved} is outside ALLOWED_ROOTS ({allowed})."
+            )
+    return resolved
+
+
+def _is_hidden_entry(entry: os.DirEntry[str], st: os.stat_result) -> bool:
+    if entry.name.startswith("."):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    return bool(file_attrs & FILE_ATTRIBUTE_HIDDEN)
+
+
+def _kind_from_mode(mode: int) -> str:
+    if stat.S_ISDIR(mode):
+        return "directory"
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if stat.S_ISREG(mode):
+        return "file"
+    return "other"
+
+
+def encode_powershell_command(command: str) -> str:
+    """Wrap command with UTF-8 console encoding and encode as UTF-16LE base64."""
+    wrapped = (
+        "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        + command
+    )
+    return base64.b64encode(wrapped.encode("utf-16-le")).decode("ascii")
+
+
+def build_shell_argv(command: str, shell: str) -> list[str]:
+    """Return argv for PowerShell (5.1), pwsh (7+), or cmd.exe."""
+    chosen = shell.lower().strip()
+    if chosen not in VALID_SHELLS:
+        raise ValueError(f"shell must be one of: {', '.join(VALID_SHELLS)}.")
+
+    if chosen == "cmd":
+        cmd_exe = shutil.which("cmd.exe") or shutil.which("cmd") or "cmd.exe"
+        return [cmd_exe, "/d", "/s", "/c", command]
+
+    encoded = encode_powershell_command(command)
+    if chosen == "pwsh":
+        pwsh = shutil.which("pwsh") or shutil.which("pwsh.exe")
+        if pwsh:
+            return [pwsh, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+    ps = (
+        shutil.which("powershell.exe")
+        or shutil.which("powershell")
+        or shutil.which("pwsh")
+        or "powershell.exe"
+    )
+    return [ps, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+
+
+def _append_audit(path: Path, event: dict[str, Any]) -> bool:
+    """Append command metadata only. Never persist raw command text or output."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, separators=(",", ":")) + "\n")
+        return True
+    except OSError:
+        logger.exception("Could not write command audit event.")
+        return False
+
+
+async def _capture_stream(
+    stream: asyncio.StreamReader, budget: dict[str, Any]
+) -> tuple[bytes, int]:
+    retained: list[bytes] = []
+    total_bytes = 0
+    while chunk := await stream.read(65536):
+        total_bytes += len(chunk)
+        keep = min(len(chunk), budget["remaining"])
+        budget["remaining"] -= keep
+        if keep < len(chunk):
+            budget["truncated"] = True
+        if keep:
+            retained.append(chunk[:keep])
+    return b"".join(retained), total_bytes
+
+
+async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
+    """Terminate the shell and all descendant processes (critical on Windows)."""
+    if process.returncode is not None:
+        return
+    if sys.platform == "win32" and process.pid:
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/F",
+                "/T",
+                "/PID",
+                str(process.pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.wait(), timeout=10)
+            return
+        except (OSError, TimeoutError):
+            pass
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
+
+
+async def get_local_pc_info(*, settings: Settings) -> dict[str, Any]:
+    """Return host, Windows OS, user, elevation status, available shells, and disk info."""
+    cwd = settings.default_working_directory.resolve()
+    disk_target = cwd if cwd.exists() else Path.home()
+    usage = shutil.disk_usage(disk_target)
+    return {
+        "hostname": platform.node(),
+        "user": getpass.getuser(),
+        "is_admin": _is_admin(),
+        "platform": sys.platform,
+        "os": platform.platform(),
+        "release": platform.release(),
+        "version": platform.version(),
+        "architecture": platform.machine(),
+        "python_version": platform.python_version(),
+        "default_shell": settings.default_shell,
+        "available_shells": {
+            "powershell": shutil.which("powershell.exe") or shutil.which("powershell"),
+            "pwsh": shutil.which("pwsh") or shutil.which("pwsh.exe"),
+            "cmd": shutil.which("cmd.exe") or shutil.which("cmd"),
+        },
+        "default_working_directory": str(cwd),
+        "allowed_roots": [str(root) for root in settings.allowed_roots],
+        "disk": {
+            "path": str(disk_target),
+            "total_gb": round(usage.total / (1024**3), 2),
+            "used_gb": round(usage.used / (1024**3), 2),
+            "free_gb": round(usage.free / (1024**3), 2),
+        },
+    }
+
+
+async def execute_windows_command(
+    command: str,
+    *,
+    working_directory: str,
+    shell: str,
+    timeout_seconds: int,
+    settings: Settings,
+) -> dict[str, Any]:
+    """Run a local Windows terminal command and return bounded output + audit metadata."""
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("command must be a non-empty string.")
+    if len(command) > settings.max_command_length:
+        raise ValueError(
+            f"command exceeds MAX_COMMAND_LENGTH ({settings.max_command_length})."
+        )
+    if not 1 <= timeout_seconds <= settings.command_max_timeout_seconds:
+        raise ValueError(
+            f"timeout_seconds must be between 1 and {settings.command_max_timeout_seconds}."
+        )
+
+    cwd_input = working_directory.strip() or str(settings.default_working_directory)
+    cwd = _resolve_path(cwd_input, settings)
+    if not cwd.is_dir():
+        raise ValueError(f"working_directory does not exist or is not a directory: {cwd}")
+
+    chosen_shell = (shell or settings.default_shell).strip().lower()
+    argv = build_shell_argv(command, chosen_shell)
+    command_hash = hashlib.sha256(command.encode("utf-8")).hexdigest()
+    started = time.monotonic()
+    budget: dict[str, Any] = {
+        "remaining": settings.max_output_bytes,
+        "truncated": False,
+    }
+
+    process = await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    assert process.stdout is not None
+    assert process.stderr is not None
+
+    stdout_task = asyncio.create_task(_capture_stream(process.stdout, budget))
+    stderr_task = asyncio.create_task(_capture_stream(process.stderr, budget))
+    timed_out = False
+
+    try:
+        await asyncio.wait_for(process.wait(), timeout=timeout_seconds)
+    except TimeoutError:
+        timed_out = True
+        await _kill_process_tree(process)
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except TimeoutError:
+            pass
+    except asyncio.CancelledError:
+        await _kill_process_tree(process)
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        raise
+
+    stdout_bytes, stdout_total = await stdout_task
+    stderr_bytes, stderr_total = await stderr_task
+    duration = round(time.monotonic() - started, 3)
+
+    audit_logged = _append_audit(
+        settings.command_audit_log,
+        {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "host": platform.node(),
+            "user": getpass.getuser(),
+            "shell": chosen_shell,
+            "working_directory": str(cwd),
+            "command_sha256": command_hash,
+            "exit_code": process.returncode,
+            "timed_out": timed_out,
+            "duration_seconds": duration,
+            "stdout_bytes": stdout_total,
+            "stderr_bytes": stderr_total,
+            "output_truncated": budget["truncated"],
+        },
+    )
+
+    return {
+        "host": platform.node(),
+        "shell": os.path.basename(argv[0]),
+        "working_directory": str(cwd),
+        "exit_code": process.returncode,
+        "stdout": stdout_bytes.decode("utf-8", errors="replace"),
+        "stderr": stderr_bytes.decode("utf-8", errors="replace"),
+        "timed_out": timed_out,
+        "duration_seconds": duration,
+        "output_truncated": budget["truncated"],
+        "audit_logged": audit_logged,
+        "command_sha256": command_hash,
+    }
+
+
+async def read_local_file(
+    path: str, *, max_bytes: int, settings: Settings
+) -> dict[str, Any]:
+    if not 1 <= max_bytes <= settings.max_file_bytes:
+        raise ValueError(f"max_bytes must be between 1 and {settings.max_file_bytes}.")
+    target = _resolve_path(path, settings)
+    size = target.stat().st_size
+    with target.open("rb") as handle:
+        data = handle.read(max_bytes + 1)
+
+    truncated = len(data) > max_bytes or size > max_bytes
+    data = data[:max_bytes]
+    return {
+        "path": str(target),
+        "content": data.decode("utf-8", errors="replace"),
+        "bytes_read": len(data),
+        "file_size": size,
+        "truncated": truncated,
+    }
+
+
+def _atomic_write_bytes(target: Path, data: bytes, *, create_parents: bool) -> None:
+    if create_parents:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.win-mcp-{os.urandom(8).hex()}.tmp"
+    try:
+        with tmp.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+async def write_local_file(
+    path: str,
+    content: str,
+    *,
+    create_parents: bool,
+    settings: Settings,
+) -> dict[str, Any]:
+    target = _resolve_path(path, settings)
+    data = content.encode("utf-8")
+    if len(data) > settings.max_file_bytes:
+        raise ValueError(f"content exceeds MAX_FILE_BYTES ({settings.max_file_bytes}).")
+    _atomic_write_bytes(target, data, create_parents=create_parents)
+    return {
+        "path": str(target),
+        "bytes_written": len(data),
+        "created_parent_directories": create_parents,
+    }
+
+
+async def write_local_files(
+    files: list[dict[str, Any]],
+    *,
+    create_parents: bool,
+    settings: Settings,
+) -> dict[str, Any]:
+    """Stage multiple UTF-8 files, then atomically replace each target."""
+    if not isinstance(files, list) or not files:
+        raise ValueError("files must be a non-empty list.")
+    if len(files) > MAX_BATCH_FILES:
+        raise ValueError(f"A batch can contain at most {MAX_BATCH_FILES} files.")
+
+    prepared: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    total_bytes = 0
+
+    for index, item in enumerate(files):
+        if not isinstance(item, dict):
+            raise ValueError(f"files[{index}] must be an object.")
+        if set(item) - {"path", "content"}:
+            raise ValueError(f"files[{index}] contains unsupported fields.")
+        raw_path = item.get("path")
+        content = item.get("content")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError(f"files[{index}].path must be a non-empty path.")
+        if not isinstance(content, str):
+            raise ValueError(f"files[{index}].content must be a UTF-8 text string.")
+
+        target = _resolve_path(raw_path, settings)
+        key = os.path.normcase(str(target))
+        if key in seen_paths:
+            raise ValueError(f"Duplicate target path in batch: {raw_path}")
+        seen_paths.add(key)
+
+        data = content.encode("utf-8")
+        if len(data) > settings.max_file_bytes:
+            raise ValueError(f"{raw_path} exceeds MAX_FILE_BYTES ({settings.max_file_bytes}).")
+        total_bytes += len(data)
+        if total_bytes > MAX_BATCH_TOTAL_BYTES:
+            raise ValueError("A batch cannot exceed 20 MiB in total.")
+
+        tmp = target.parent / f".{target.name}.win-mcp-{os.urandom(8).hex()}.tmp"
+        prepared.append({"target": target, "data": data, "tmp": tmp})
+
+    if create_parents:
+        for item in prepared:
+            item["target"].parent.mkdir(parents=True, exist_ok=True)
+
+    staged: list[dict[str, Any]] = []
+    try:
+        for item in prepared:
+            with item["tmp"].open("wb") as handle:
+                handle.write(item["data"])
+                handle.flush()
+                os.fsync(handle.fileno())
+            staged.append(item)
+    except Exception:
+        for staged_item in [*staged, item]:
+            try:
+                staged_item["tmp"].unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+    committed: list[dict[str, Any]] = []
+    for index, item in enumerate(prepared):
+        try:
+            os.replace(item["tmp"], item["target"])
+        except Exception as exc:
+            remaining = prepared[index:]
+            for pending in remaining:
+                try:
+                    pending["tmp"].unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return {
+                "status": "partial_failure" if committed else "failed",
+                "files_written": len(committed),
+                "total_files": len(prepared),
+                "committed_files": committed,
+                "failed_path": str(item["target"]),
+                "not_committed": [str(p["target"]) for p in remaining],
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        committed.append(
+            {"path": str(item["target"]), "bytes_written": len(item["data"])}
+        )
+
+    return {
+        "status": "success",
+        "files_written": len(committed),
+        "total_files": len(prepared),
+        "total_bytes_written": sum(item["bytes_written"] for item in committed),
+        "files": committed,
+    }
+
+
+async def list_local_directory(
+    path: str,
+    *,
+    include_hidden: bool,
+    limit: int,
+    settings: Settings,
+) -> dict[str, Any]:
+    if not 1 <= limit <= 1000:
+        raise ValueError("limit must be between 1 and 1000.")
+    target = _resolve_path(path, settings)
+    if not target.is_dir():
+        raise ValueError(f"Not a directory: {target}")
+
+    items: list[tuple[str, dict[str, Any]]] = []
+    with os.scandir(target) as it:
+        for entry in it:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not include_hidden and _is_hidden_entry(entry, st):
+                continue
+            items.append(
+                (
+                    entry.name.lower(),
+                    {
+                        "name": entry.name,
+                        "type": _kind_from_mode(st.st_mode),
+                        "size": st.st_size,
+                        "modified_at": int(st.st_mtime),
+                    },
+                )
+            )
+
+    items.sort(key=lambda pair: pair[0])
+    selected = [record for _, record in items[:limit]]
+    return {
+        "path": str(target),
+        "entries": selected,
+        "entry_count": len(selected),
+        "total_visible": len(items),
+        "truncated": len(items) > limit,
+    }
+
+
+async def get_local_file_info(path: str, *, settings: Settings) -> dict[str, Any]:
+    target = _resolve_path(path, settings)
+    st = target.lstat()
+    return {
+        "path": str(target),
+        "type": _kind_from_mode(st.st_mode),
+        "size": st.st_size,
+        "readonly": not bool(st.st_mode & stat.S_IWRITE),
+        "created_at": int(st.st_ctime),
+        "modified_at": int(st.st_mtime),
+    }
