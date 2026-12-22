@@ -110,4 +110,64 @@ Go to **Connectors / Add MCP server** and configure:
 - **Run as a non-Admin Windows user** unless elevation is strictly required.
 - **Metadata-only audit logging:** `command_audit.jsonl` records timestamps, SHA-256 command hashes, durations, and exit codes—never raw commands or outputs.
 - **Hashed tokens & brute-force lockout:** OAuth tokens and authorization codes are stored as SHA-256 hashes in SQLite (`oauth.sqlite3`). Five wrong passphrases lock `/oauth/login` for 15 minutes.
-- **Instant kill switch:** Stop `start-server.ps1` or `start-reverse-tunnel.ps1` anytime to cut off remote access completely.
+- **Instant kill switch:** Stop `start-server.ps1` or `start-reverse-tunnel.ps1` anytime to cut off remote access completely.
+
+---
+
+## High-Speed Desktop GUI & Browser Automation (`v0.3.0`)
+
+In addition to terminal and filesystem tools, `windows-terminal-mcp` now includes a persistent
+single-threaded STA COM `DesktopWorker` (`src/windows_mcp/desktop_worker.py`) for low-latency
+Windows desktop and Brave/Chromium browser automation.
+
+### Desktop GUI, Batching & Browser Tools (15 new tools — 22 total)
+
+| Tool | Purpose |
+| --- | --- |
+| `win_run_sequence` | Execute up to 40 validated desktop/browser actions locally in **one MCP round trip** (`click`, `double_click`, `right_click`, `type`, `hotkey`, `scroll`, `drag`, `launch_app`, `open_url`, `open_path`, `browser_action`, `wait`, `wait_for_window`, `wait_for_element`, `wait_for_change`, `ui_tree`, `snapshot`, `screenshot`, `verify_window`, `verify_element`) with retries, conditionals, timeouts, active HUD indicator, and user-input preemption |
+| `win_snapshot` | Capture active window metadata, cached UIA element refs (`e1..eN`), and a fast `mss` JPEG screenshot in **one call** |
+| `win_browser_action` | High-level Brave (default, ad-free), Chrome, and Edge navigation (`goto`, `new_tab`, `close_tab`, `switch_tab`, `back`, `forward`, `reload`, `find`, `scroll_page`, `read_page_text` for webpage/YouTube comments & links, plus `youtube_search`, `youtube_play_pause`, `youtube_mute`, `youtube_fullscreen`, `youtube_theater`, `youtube_seek_forward`, `youtube_seek_back`, `youtube_captions`, `youtube_next`) |
+| `win_open_url` | Open any URL directly in Brave (default), Chrome, Edge, or system default browser |
+| `win_list_windows` | List visible desktop windows (`hwnd`, title, process, bounding rect, active/minimized state) |
+| `win_focus_window` | Restore and bring a target window to the foreground |
+| `win_ui_tree` | Fast raw `IUIAutomation` + `CacheRequest` tree inspection with short-TTL ref cache (`e1..eN`) and `dom_only=True` browser DOM mode |
+| `win_screenshot` | Fast on-demand `mss` JPEG screen/window/region capture with cursor crosshair |
+| `win_click` | Click by cached ref (`ref="e5"`), targeted UIA `FindFirst` (`element_name`), native `InvokePattern`, or `(x, y)` coordinates |
+| `win_type` | Fast batched Unicode `SendInput` or clipboard-preserving paste with `clear_first` / `press_enter` |
+| `win_hotkey` | Press keys or shortcut chords (`['ctrl', 'c']`, `['alt', 'f4']`, etc.) |
+| `win_scroll` / `win_drag` | Mouse wheel scrolling and smooth drag-and-drop |
+| `win_launch_app` | Launch any desktop `.exe`/`.bat` visibly and wait for its window |
+| `win_preview_control` | Start, stop, or check status of the optional on-demand `/preview` MJPEG viewer |
+
+### Architecture Highlights
+- **Persistent STA COM Worker (`DesktopWorker`):** Initializes `IUIAutomation` once on a dedicated daemon STA thread and uses `IUIAutomationCacheRequest` + targeted `FindFirst` lookups instead of slow recursive wrapper scans.
+- **Short-TTL Ref Cache (`e1`, `e2`, ...):** Caches plain element metadata (no stale COM references) for 8 seconds and automatically invalidates on `hwnd`, title, or window-rect changes.
+- **Smart Synchronization (`wait_for_change`):** Uses fast 64-bit perceptual difference hashing over `mss` captures so batched sequences react immediately when a dialog or webpage finishes rendering.
+- **User Priority & Visible Indicator:** Checks `GetLastInputInfo` + cursor drift between steps so physical user mouse/keyboard input immediately pauses automation, alongside the `(0, 0)` top-left failsafe and a click-through top-right HUD pill while sequences run.
+- **Never bypasses UAC:** Windows UAC secure prompts must always be confirmed manually by the user.
+
+### Optional On-Demand Live Preview (`/preview`)
+- **Off by default (`ENABLE_LIVE_PREVIEW=false`):** Consumes **0% CPU/GPU** when stopped or when no viewer tab is open, and never saves screen recordings to disk.
+- **OAuth / Owner Passphrase Protected:** Open `<MCP_PUBLIC_URL>/preview` in a browser and sign in with `OAUTH_OWNER_PASSWORD` (or send an OAuth `Authorization: Bearer <token>` header).
+- **Explicit Start/Stop:** Start or stop streaming via `win_preview_control(action="start"|"stop")` or the **Start / Stop Preview** buttons inside `/preview`. Automatically halts on viewer disconnect or after `PREVIEW_IDLE_TIMEOUT_SECONDS`.
+- *(Why MJPEG over HTTPS instead of WebRTC/FFmpeg? Remote MCP clients like Gemini Enterprise consume request/response HTTP tools and cannot ingest WebRTC video tracks, and ngrok free tier does not tunnel UDP media. On-demand MJPEG works over your existing HTTPS tunnel with zero extra native dependencies and zero idle overhead.)*
+
+### Measured Benchmarks (HP ProBook 440 G4 — i5-7300U, Intel HD 620, 8 GB DDR4)
+Run locally via `python scripts/benchmark_gui.py --mode after`:
+
+| Benchmark | Before (P50 / P95 / Avg) | After (P50 / P95 / Avg) | Speedup |
+| --- | --- | --- | --- |
+| UIA Tree Inspection (Fresh) | `451.7 / 2161.3 / 706.4 ms` | `138.6 / 180.9 / 143.9 ms` | **4.9x avg (12x P95)** |
+| UIA Tree Inspection (Cached) | `451.7 ms` (uncached) | `0.34 / 0.54 / 0.37 ms` | **>1,300x** |
+| Element Click by Cached Ref | `850.3 / 941.7 / 837.2 ms` | `22.7 / 36.2 / 24.7 ms` | **34x** |
+| Element Click by Name (Targeted) | `850.3 / 941.7 / 837.2 ms` | `33.6 / 37.0 / 34.3 ms` | **24x** |
+| Keyboard Type + Clear | `456.9 / 639.6 / 484.9 ms` | `51.1 / 55.1 / 51.4 ms` | **9.4x** |
+| Screenshot (`mss` vs PIL) | `85.6 / 746.2 / 153.4 ms` (6.5 FPS) | `50.1 / 53.1 / 52.3 ms` (19.1 FPS) | **2.9x avg (14x P95)** |
+| Continuous MJPEG Burst (30f) | N/A | `20.0 FPS`, `0` dropped, `24.8 KB/f` | Ephemeral, 0% idle |
+| 7-Step Workflow (`win_run_sequence`) | `2031.7 ms` local + **7 round trips** | `286.2 ms` local + **1 round trip** | **7.1x local + 7x fewer RTTs** |
+| Brave DOM Text Read (`read_page_text`) | Timed out (>120s) | `67 ms` (`doc_found=True`) | Instant DOM access |
+
+### Troubleshooting
+- **New tools not showing in Gemini Enterprise:** Open your Windows MCP connector settings in Gemini Enterprise and refresh/enable the newly exposed `win_*` tools.
+- **Hidden Background Mode:** Scheduled Tasks launch windowless via `.venv\Scripts\pythonw.exe scripts\run-hidden.pyw server` (and `ngrok`). Logs live in `%LOCALAPPDATA%\windows-mcp\logs\`.
+- **Emergency Stop:** Slam your mouse to the top-left corner `(0, 0)` or move your mouse/press a key during any `win_run_sequence` run to immediately halt automation.
