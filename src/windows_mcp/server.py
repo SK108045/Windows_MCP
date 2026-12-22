@@ -1,4 +1,4 @@
-"""OAuth-protected MCP tools for controlling a local Windows PC terminal and files."""
+"""OAuth-protected MCP tools for controlling a local Windows PC terminal, files, and desktop GUI."""
 
 from __future__ import annotations
 
@@ -20,6 +20,19 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, request_response
 
 from .config import Settings
+from .gui_win import (
+    gui_click,
+    gui_drag,
+    gui_focus_window,
+    gui_get_ui_tree,
+    gui_launch_app,
+    gui_list_windows,
+    gui_open_url,
+    gui_press_hotkey,
+    gui_scroll,
+    gui_take_screenshot,
+    gui_type_text,
+)
 from .local_win import (
     execute_windows_command,
     get_local_file_info,
@@ -52,9 +65,10 @@ def build_server(**server_kwargs: Any) -> MCPServer:
     server = MCPServer(
         "Windows Terminal MCP",
         instructions=(
-            "Local Windows PC terminal and filesystem tools accessed over an authenticated "
-            "connection. Use read-only inspection first; confirm destructive or security-sensitive "
-            "changes with the user before executing them."
+            "Local Windows PC terminal, filesystem, and desktop GUI automation tools accessed "
+            "over an authenticated connection. Use read-only inspection first (win_list_windows, "
+            "win_ui_tree, win_screenshot); confirm destructive or security-sensitive changes with "
+            "the user before executing them."
         ),
         **server_kwargs,
     )
@@ -159,6 +173,220 @@ async def win_get_file_info(path: str) -> dict[str, Any]:
     """Get metadata for a file or directory on the Windows PC (type, size, timestamps)."""
     settings = Settings.from_env()
     return await get_local_file_info(path, settings=settings)
+
+
+# ---------------------------------------------------------------------------
+# Desktop GUI Automation Tools
+# ---------------------------------------------------------------------------
+@tool
+async def win_list_windows(
+    only_visible: bool = True,
+    title_contains: str = "",
+) -> dict[str, Any]:
+    """List open Windows desktop windows with hwnd, title, process name, rect, and active state."""
+    return await gui_list_windows(only_visible=only_visible, title_contains=title_contains)
+
+
+@tool
+async def win_focus_window(
+    title_contains: str = "",
+    hwnd: int = 0,
+    restore_if_minimized: bool = True,
+) -> dict[str, Any]:
+    """Bring a Windows desktop window to the foreground by partial title or hwnd."""
+    settings = Settings.from_env()
+    return await gui_focus_window(
+        title_contains=title_contains,
+        hwnd=hwnd,
+        restore_if_minimized=restore_if_minimized,
+        settings=settings,
+    )
+
+
+@tool
+async def win_ui_tree(
+    title_contains: str = "",
+    hwnd: int = 0,
+    max_depth: int = 6,
+    max_elements: int = 200,
+    interactive_only: bool = True,
+    timeout_seconds: float = 4.0,
+) -> dict[str, Any]:
+    """Inspect interactive UI Automation elements (buttons, inputs, lists, coordinates) of a window.
+
+    Works on WPF apps (like FIFA Mod Manager / FIFA Editor Tool), Win32 apps, dialogs, and browsers.
+    Omit title_contains and hwnd to inspect the active foreground window.
+    """
+    return await gui_get_ui_tree(
+        title_contains=title_contains,
+        hwnd=hwnd,
+        max_depth=max_depth,
+        max_elements=max_elements,
+        interactive_only=interactive_only,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+@tool
+async def win_screenshot(
+    scale: float = 0.7,
+    quality: int = 75,
+    region: str = "",
+    window_title: str = "",
+    save_path: str = "",
+    include_base64: bool = True,
+    draw_cursor: bool = True,
+) -> dict[str, Any]:
+    """Capture a compressed JPEG screenshot of the Windows desktop, a window, or a region ('x,y,w,h').
+
+    Returns screen dimensions, cursor position, saved_path, and base64_data (when include_base64=True).
+    """
+    settings = Settings.from_env()
+    return await gui_take_screenshot(
+        scale=scale,
+        quality=quality,
+        region=region,
+        window_title=window_title,
+        save_path=save_path,
+        include_base64=include_base64,
+        draw_cursor=draw_cursor,
+        settings=settings,
+    )
+
+
+@tool
+async def win_click(
+    x: int = -1,
+    y: int = -1,
+    button: str = "left",
+    clicks: int = 1,
+    window_title: str = "",
+    element_name: str = "",
+    control_type: str = "",
+    exact_match: bool = False,
+) -> dict[str, Any]:
+    """Click the Windows mouse at screen coordinates (x, y) or on a named UI element.
+
+    Use button='left'|'right'|'middle' and clicks=1|2. When element_name is provided, locates the
+    control via UI Automation inside window_title (or the foreground window) and clicks its center.
+    Move the mouse to top-left corner (0, 0) at any time to trigger the emergency failsafe.
+    """
+    settings = Settings.from_env()
+    return await gui_click(
+        x=x,
+        y=y,
+        button=button,
+        clicks=clicks,
+        window_title=window_title,
+        element_name=element_name,
+        control_type=control_type,
+        exact_match=exact_match,
+        settings=settings,
+    )
+
+
+@tool
+async def win_type(
+    text: str,
+    press_enter: bool = False,
+    clear_first: bool = False,
+    use_clipboard: bool = True,
+    interval: float = 0.01,
+) -> dict[str, Any]:
+    """Type or paste text into the focused Windows control.
+
+    Defaults to use_clipboard=True (fast, accurate for file paths with backslashes/spaces) while
+    preserving the previous clipboard contents. Set clear_first=True to select-all and clear first.
+    """
+    settings = Settings.from_env()
+    return await gui_type_text(
+        text=text,
+        press_enter=press_enter,
+        clear_first=clear_first,
+        use_clipboard=use_clipboard,
+        interval=interval,
+        settings=settings,
+    )
+
+
+@tool
+async def win_hotkey(keys: list[str]) -> dict[str, Any]:
+    """Press a keyboard key or shortcut chord on Windows, e.g. ['enter'], ['ctrl', 'c'], ['alt', 'f4']."""
+    settings = Settings.from_env()
+    return await gui_press_hotkey(keys=keys, settings=settings)
+
+
+@tool
+async def win_scroll(
+    clicks: int,
+    x: int = -1,
+    y: int = -1,
+    horizontal: bool = False,
+) -> dict[str, Any]:
+    """Scroll the mouse wheel up (clicks > 0) or down (clicks < 0), optionally at (x, y)."""
+    settings = Settings.from_env()
+    return await gui_scroll(clicks=clicks, x=x, y=y, horizontal=horizontal, settings=settings)
+
+
+@tool
+async def win_drag(
+    start_x: int,
+    start_y: int,
+    end_x: int,
+    end_y: int,
+    duration: float = 0.3,
+    button: str = "left",
+) -> dict[str, Any]:
+    """Drag the mouse smoothly from (start_x, start_y) to (end_x, end_y) on the Windows desktop."""
+    settings = Settings.from_env()
+    return await gui_drag(
+        start_x=start_x,
+        start_y=start_y,
+        end_x=end_x,
+        end_y=end_y,
+        duration=duration,
+        button=button,
+        settings=settings,
+    )
+
+
+@tool
+async def win_launch_app(
+    target: str,
+    arguments: str = "",
+    working_directory: str = "",
+    wait_for_window: str = "",
+    wait_timeout_seconds: float = 10.0,
+) -> dict[str, Any]:
+    """Launch a Windows desktop app/executable visibly and optionally wait for its window to appear."""
+    settings = Settings.from_env()
+    return await gui_launch_app(
+        target=target,
+        arguments=arguments,
+        working_directory=working_directory,
+        wait_for_window=wait_for_window,
+        wait_timeout_seconds=wait_timeout_seconds,
+        settings=settings,
+    )
+
+
+
+@tool
+async def win_open_url(
+    url: str,
+    browser: str = "brave",
+    new_window: bool = False,
+    wait_seconds: float = 1.5,
+) -> dict[str, Any]:
+    """Open a URL in Brave (default, ad-free), Chrome, Edge, or the system default browser and focus it."""
+    settings = Settings.from_env()
+    return await gui_open_url(
+        url=url,
+        browser=browser,
+        new_window=new_window,
+        wait_seconds=wait_seconds,
+        settings=settings,
+    )
 
 
 def build_oauth_app(settings: Settings, security: TransportSecuritySettings) -> Any:
