@@ -522,7 +522,7 @@ async def win_open_url(
     url: str,
     browser: str = "brave",
     new_window: bool = False,
-    wait_seconds: float = 0.6,
+    wait_seconds: float = 0.9,
 ) -> dict[str, Any]:
     """Open a URL in Brave (default, ad-free), Chrome, Edge, or the default browser."""
     settings = _get_settings()
