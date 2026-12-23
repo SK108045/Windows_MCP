@@ -2,17 +2,23 @@
 
 import asyncio
 import base64
+import sys
 
 import pytest
 
 from windows_mcp.config import Settings
 from windows_mcp.local_win import (
+    _WARM_POOL,
+    _reconcile_process_exit,
     build_shell_argv,
     encode_powershell_command,
+    execute_windows_command,
     get_local_file_info,
     get_local_pc_info,
     list_local_directory,
+    prewarm_default_shell,
     read_local_file,
+    shutdown_warm_shells,
     write_local_file,
     write_local_files,
 )
@@ -102,3 +108,101 @@ def test_get_pc_info_returns_expected_fields(monkeypatch, tmp_path):
     assert info["user"]
     assert info["default_shell"] == "powershell"
     assert info["disk"]["total_gb"] > 0
+
+class _FakePopen:
+    def __init__(self, returncode):
+        self._returncode = returncode
+
+    def poll(self):
+        return self._returncode
+
+
+class _FakeTransport:
+    def __init__(self, popen):
+        self.popen = popen
+        self.returncode = None
+
+    def get_extra_info(self, name):
+        assert name == "subprocess"
+        return self.popen
+
+    def _process_exited(self, returncode):
+        self.returncode = returncode
+
+
+class _FakeProcess:
+    def __init__(self, returncode):
+        self._transport = _FakeTransport(_FakePopen(returncode))
+
+    @property
+    def returncode(self):
+        return self._transport.returncode
+
+
+def test_reconcile_process_exit_recovers_native_exit_code():
+    process = _FakeProcess(7)
+
+    assert _reconcile_process_exit(process) is True
+    assert process.returncode == 7
+
+
+def test_reconcile_process_exit_does_not_mark_running_process_complete():
+    process = _FakeProcess(None)
+
+    assert _reconcile_process_exit(process) is False
+    assert process.returncode is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows subprocess integration test")
+@pytest.mark.parametrize(
+    ("shell", "command", "expected"),
+    [
+        ("cmd", "echo WINMCP_EXECUTION_OK", "WINMCP_EXECUTION_OK"),
+        ("powershell", "Write-Output 'WINMCP_EXECUTION_OK'", "WINMCP_EXECUTION_OK"),
+    ],
+)
+def test_execute_windows_command_returns_exit_code_without_timeout(
+    monkeypatch, tmp_path, shell, command, expected
+):
+    settings = _make_settings(monkeypatch, tmp_path)
+    result = asyncio.run(
+        execute_windows_command(
+            command,
+            working_directory=str(tmp_path),
+            shell=shell,
+            timeout_seconds=10,
+            settings=settings,
+        )
+    )
+
+    assert result["timed_out"] is False
+    assert result["exit_code"] == 0
+    assert expected in result["stdout"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows warm PowerShell integration test")
+def test_execute_windows_command_warm_powershell_returns_exit_code(
+    monkeypatch, tmp_path
+):
+    settings = _make_settings(monkeypatch, tmp_path)
+
+    async def run():
+        prewarm_default_shell(settings)
+        task = _WARM_POOL._refilling.get(settings.default_shell)
+        if task is not None:
+            await asyncio.wait_for(asyncio.shield(task), timeout=20)
+        try:
+            return await execute_windows_command(
+                "Write-Output 'WINMCP_WARM_EXECUTION_OK'",
+                working_directory=str(tmp_path),
+                shell="powershell",
+                timeout_seconds=10,
+                settings=settings,
+            )
+        finally:
+            await shutdown_warm_shells()
+
+    result = asyncio.run(run())
+    assert result["timed_out"] is False
+    assert result["exit_code"] == 0
+    assert "WINMCP_WARM_EXECUTION_OK" in result["stdout"]

@@ -169,6 +169,40 @@ async def _capture_stream(
     return b"".join(retained), total_bytes
 
 
+def _reconcile_process_exit(process: asyncio.subprocess.Process) -> bool:
+    """Recover a native process exit when Windows misses asyncio's exit callback.
+
+    Popen.poll() is a non-blocking check of the native process handle on Windows.
+    This fallback is called only after the regular asyncio wait has timed out, so
+    the successful command path keeps its existing latency and warm-shell reuse.
+    """
+    if process.returncode is not None:
+        return True
+
+    transport = getattr(process, "_transport", None)
+    if transport is None:
+        return False
+
+    try:
+        popen = transport.get_extra_info("subprocess")
+        returncode = popen.poll() if popen is not None else None
+    except (AttributeError, OSError, ValueError):
+        logger.debug("Could not reconcile native subprocess exit.", exc_info=True)
+        return False
+
+    if returncode is None:
+        return False
+
+    process_exited = getattr(transport, "_process_exited", None)
+    if not callable(process_exited):
+        return False
+
+    # asyncio's subprocess transport owns Process.returncode and its waiters.
+    # Notify it of the status already confirmed by the native Windows handle.
+    process_exited(returncode)
+    return process.returncode is not None
+
+
 async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
     """Terminate the shell and all descendant processes (critical on Windows)."""
     if process.returncode is not None:
@@ -181,12 +215,15 @@ async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
                 "/T",
                 "/PID",
                 str(process.pid),
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
                 **_SUBPROCESS_KWARGS,
             )
             await asyncio.wait_for(killer.wait(), timeout=10)
-            return
+            # taskkill can finish before asyncio's Proactor callback is delivered.
+            if _reconcile_process_exit(process):
+                return
         except (OSError, TimeoutError):
             pass
     try:
@@ -195,23 +232,58 @@ async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
         pass
 
 
+async def _drain_subprocess_stream(stream: asyncio.StreamReader | None) -> None:
+    if stream is None:
+        return
+    try:
+        while await stream.read(65536):
+            pass
+    except (ConnectionError, OSError):
+        pass
+
+
 async def _terminate_and_close(process: asyncio.subprocess.Process) -> None:
     if process.stdin is not None:
         try:
             process.stdin.close()
-        except Exception:
+        except (BrokenPipeError, OSError):
             pass
     await _kill_process_tree(process)
     try:
         await asyncio.wait_for(process.wait(), timeout=3)
     except (TimeoutError, OSError):
-        pass
-    transport = getattr(process, "_transport", None)
-    if transport is not None:
+        if not _reconcile_process_exit(process):
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(process.wait(), timeout=2)
+            except (TimeoutError, OSError):
+                _reconcile_process_exit(process)
+
+    # Let the Proactor finish every redirected pipe before the event loop closes.
+    drains = [
+        asyncio.create_task(_drain_subprocess_stream(stream))
+        for stream in (process.stdout, process.stderr)
+        if stream is not None
+    ]
+    if drains:
         try:
-            transport.close()
-        except Exception:
+            await asyncio.wait_for(asyncio.gather(*drains), timeout=2)
+        except TimeoutError:
+            for task in drains:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*drains, return_exceptions=True)
+
+    if process.stdin is not None:
+        try:
+            await asyncio.wait_for(process.stdin.wait_closed(), timeout=1)
+        except (BrokenPipeError, ConnectionError, OSError, TimeoutError):
             pass
+    # Give queued pipe-closure callbacks a chance to release native handles.
+    await asyncio.sleep(0)
 
 
 class _WarmPowerShellPool:
@@ -459,6 +531,8 @@ async def execute_windows_command(
         assert process.stdin is not None
         process.stdin.write(_build_warm_powershell_dispatch(command, cwd))
         await process.stdin.drain()
+        # Closing stdin delivers EOF to the one-shot shell; do not wait_closed()
+        # on the request path because that can add avoidable latency on Windows.
         process.stdin.close()
         shell_basename = os.path.basename(exe)
     else:
@@ -467,6 +541,7 @@ async def execute_windows_command(
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             **_SUBPROCESS_KWARGS,
@@ -482,12 +557,16 @@ async def execute_windows_command(
     try:
         await asyncio.wait_for(process.wait(), timeout=timeout_seconds)
     except TimeoutError:
-        timed_out = True
-        await _kill_process_tree(process)
-        try:
-            await asyncio.wait_for(process.wait(), timeout=5)
-        except TimeoutError:
-            pass
+        # Windows can occasionally miss the Proactor exit notification even
+        # when the native process handle is already signaled. Recover that
+        # exit code before terminating a command that has actually completed.
+        if not _reconcile_process_exit(process):
+            timed_out = True
+            await _kill_process_tree(process)
+            try:
+                await asyncio.wait_for(process.wait(), timeout=5)
+            except TimeoutError:
+                _reconcile_process_exit(process)
     except asyncio.CancelledError:
         await _kill_process_tree(process)
         await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
