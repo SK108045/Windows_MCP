@@ -126,7 +126,7 @@ Windows desktop and Brave/Chromium browser automation.
 | --- | --- |
 | `win_run_sequence` | Execute up to 40 validated desktop/browser actions locally in **one MCP round trip** (`click`, `double_click`, `right_click`, `type`, `hotkey`, `scroll`, `drag`, `launch_app`, `open_url`, `open_path`, `browser_action`, `wait`, `wait_for_window`, `wait_for_element`, `wait_for_change`, `ui_tree`, `snapshot`, `screenshot`, `verify_window`, `verify_element`) with retries, conditionals, timeouts, active HUD indicator, and user-input preemption |
 | `win_snapshot` | Capture active window metadata, cached UIA element refs (`e1..eN`), and a fast `mss` JPEG screenshot in **one call** |
-| win_browser_action | Brave/Chrome/Edge navigation and accessibility-DOM actions: find_element, wait_for_element, click_element, fill_element, read_page_text, plus existing tab/navigation and YouTube controls |
+| `win_browser_action` | Brave/Chrome/Edge navigation and accessibility-DOM actions: `find_element`, `wait_for_element`, `click_element`, `fill_element`, `read_page_text`, plus existing tab/navigation and YouTube controls |
 | `win_open_url` | Open any URL directly in Brave (default), Chrome, Edge, or system default browser |
 | `win_list_windows` | List visible desktop windows (`hwnd`, title, process, bounding rect, active/minimized state) |
 | `win_focus_window` | Restore and bring a target window to the foreground |
