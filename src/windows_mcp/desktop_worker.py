@@ -565,7 +565,7 @@ class _AutomationHUD:
         self._label: str = "MCP Automation Active"
         self._lock = threading.Lock()
 
-    def show(self, label: str = "MCP Automation Active  â€¢  Move mouse to stop") -> None:
+    def show(self, label: str = "MCP Automation Active  •  Move mouse to stop") -> None:
         if not IS_WINDOWS:
             return
         with self._lock:
