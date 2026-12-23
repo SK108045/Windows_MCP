@@ -59,6 +59,49 @@ logger = logging.getLogger("windows-terminal-mcp")
 
 _TOOL_FUNCTIONS: list[Callable[..., Any]] = []
 
+_SETTINGS_ENV_KEYS = (
+    "MCP_TRANSPORT",
+    "MCP_HOST",
+    "MCP_PORT",
+    "MCP_PUBLIC_URL",
+    "MCP_ALLOWED_HOSTS",
+    "OAUTH_OWNER_PASSWORD",
+    "OAUTH_ALLOWED_REDIRECT_HOSTS",
+    "OAUTH_DB_PATH",
+    "OAUTH_ACCESS_TOKEN_TTL",
+    "OAUTH_REFRESH_TOKEN_TTL",
+    "DEFAULT_SHELL",
+    "DEFAULT_WORKING_DIRECTORY",
+    "ALLOWED_ROOTS",
+    "COMMAND_TIMEOUT_SECONDS",
+    "COMMAND_MAX_TIMEOUT_SECONDS",
+    "MAX_COMMAND_LENGTH",
+    "MAX_OUTPUT_BYTES",
+    "MAX_FILE_BYTES",
+    "COMMAND_AUDIT_LOG",
+    "LOG_LEVEL",
+    "ENABLE_LIVE_PREVIEW",
+    "PREVIEW_DEFAULT_FPS",
+    "PREVIEW_MAX_FPS",
+    "PREVIEW_DEFAULT_SCALE",
+    "PREVIEW_DEFAULT_QUALITY",
+    "PREVIEW_IDLE_TIMEOUT_SECONDS",
+    "LOCALAPPDATA",
+)
+_SETTINGS_CACHE: tuple[tuple[str | None, ...], Settings] | None = None
+
+
+def _get_settings() -> Settings:
+    """Return cached Settings, rebuilding only when relevant env vars change."""
+    global _SETTINGS_CACHE
+    fingerprint = tuple(os.environ.get(key) for key in _SETTINGS_ENV_KEYS)
+    cached = _SETTINGS_CACHE
+    if cached is not None and cached[0] == fingerprint:
+        return cached[1]
+    settings = Settings.from_env()
+    _SETTINGS_CACHE = (fingerprint, settings)
+    return settings
+
 
 def tool(function: Callable[..., Any]) -> Callable[..., Any]:
     """Register an MCP tool when a server instance is built."""
@@ -71,9 +114,14 @@ def build_server(**server_kwargs: Any) -> MCPServer:
         "Windows Terminal MCP",
         instructions=(
             "Local Windows PC terminal, filesystem, and high-speed desktop GUI automation tools "
-            "accessed over an authenticated connection. Prefer `win_snapshot` for 1-call context "
-            "and `win_run_sequence` to batch multi-step GUI workflows in a single round trip. "
-            "Use read-only inspection first; confirm destructive or security-sensitive changes "
+            "accessed over an authenticated connection. Latency tips: "
+            "(1) ALWAYS batch 2+ known GUI steps into a single `win_run_sequence` call instead of "
+            "separate tool calls — each extra call adds a full remote RTT + LLM turn. "
+            "(2) Prefer `win_snapshot(include_screenshot=False)` or `win_ui_tree(dom_only=True)` "
+            "and `win_browser_action(action='read_page_text')` over screenshots whenever text/UIA "
+            "refs suffice; inline base64 images increase upload time and vision token latency. "
+            "(3) Click cached refs (`ref='eN'`) before `element_name` or coordinates. "
+            "(4) Use read-only inspection first; confirm destructive or security-sensitive changes "
             "with the user before executing them."
         ),
         **server_kwargs,
@@ -86,7 +134,7 @@ def build_server(**server_kwargs: Any) -> MCPServer:
 @tool
 async def get_pc_info() -> dict[str, Any]:
     """Report the Windows PC hostname, user, admin status, OS version, shells, and disk space."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await get_local_pc_info(settings=settings)
 
 
@@ -104,7 +152,7 @@ async def win_exec(
     PowerShell commands are sent via UTF-16LE -EncodedCommand with UTF-8 output enabled.
     Returns stdout, stderr, exit_code, timed_out, duration_seconds, and audit metadata.
     """
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await execute_windows_command(
         command,
         working_directory=working_directory,
@@ -120,7 +168,7 @@ async def win_read_file(
     max_bytes: int = 262144,
 ) -> dict[str, Any]:
     """Read a UTF-8 text file on the Windows PC (up to MAX_FILE_BYTES)."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await read_local_file(path, max_bytes=max_bytes, settings=settings)
 
 
@@ -131,7 +179,7 @@ async def win_write_file(
     create_parents: bool = False,
 ) -> dict[str, Any]:
     """Write or replace a UTF-8 text file on the Windows PC using an atomic rename."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await write_local_file(
         path,
         content,
@@ -150,7 +198,7 @@ async def win_write_files(
     Each item in files must contain path and content. Supports up to 50 files,
     MAX_FILE_BYTES per file, and 20 MiB total. All files are staged before atomic replacement.
     """
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await write_local_files(
         files,
         create_parents=create_parents,
@@ -165,7 +213,7 @@ async def win_list_directory(
     limit: int = 200,
 ) -> dict[str, Any]:
     """List directory entries on the Windows PC with type, size, and modified timestamp."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await list_local_directory(
         path,
         include_hidden=include_hidden,
@@ -177,7 +225,7 @@ async def win_list_directory(
 @tool
 async def win_get_file_info(path: str) -> dict[str, Any]:
     """Get metadata for a file or directory on the Windows PC (type, size, timestamps)."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await get_local_file_info(path, settings=settings)
 
 
@@ -194,16 +242,16 @@ async def win_run_sequence(
     final_snapshot: bool = False,
     final_screenshot: bool = False,
 ) -> dict[str, Any]:
-    """Execute a validated batch of desktop GUI actions locally in ONE MCP round trip.
+    """PREFERRED for multi-step GUI workflows: run up to 40 actions in ONE MCP round trip.
 
     Supported actions: focus_window, launch_app, open_url, open_path, click, double_click,
     right_click, type, hotkey, scroll, drag, wait, wait_for_window, wait_for_element,
     wait_for_change, ui_tree, snapshot, screenshot, verify_window, verify_element.
     Supports per-step retries, optional steps, and conditionals (if_window_exists,
-    if_window_not_exists, if_element_exists). Automatically yields if physical user input
-    is detected or the cursor moves to (0, 0).
+    if_window_not_exists, if_element_exists). Leave final_screenshot=False unless you
+    visually need the ending frame. Automatically yields on user input or cursor at (0, 0).
     """
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await gui_run_sequence(
         steps=steps,
         timeout_seconds=timeout_seconds,
@@ -227,8 +275,12 @@ async def win_snapshot(
     scale: float = 0.6,
     quality: int = 65,
 ) -> dict[str, Any]:
-    """Capture window metadata, cached UIA refs (e1..eN), and fast mss screenshot in one call."""
-    settings = Settings.from_env()
+    """Capture window metadata, cached UIA refs (e1..eN), and optional mss screenshot in one call.
+
+    Set include_screenshot=False when UIA element refs alone are sufficient to skip JPEG
+    encoding, tunnel transfer, and vision token latency.
+    """
+    settings = _get_settings()
     return await gui_snapshot(
         title_contains=title_contains,
         hwnd=hwnd,
@@ -253,7 +305,7 @@ async def win_preview_control(
 
     action must be 'status', 'start', or 'stop'. Ephemeral (never recorded) and off by default.
     """
-    settings = Settings.from_env()
+    settings = _get_settings()
     mgr = get_preview_manager(
         owner_password=settings.oauth_owner_password,
         enabled_by_default=settings.preview_enabled_by_default,
@@ -289,7 +341,7 @@ async def win_focus_window(
     restore_if_minimized: bool = True,
 ) -> dict[str, Any]:
     """Bring a Windows desktop window to the foreground by partial title or hwnd."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await gui_focus_window(
         title_contains=title_contains,
         hwnd=hwnd,
@@ -312,6 +364,7 @@ async def win_ui_tree(
     """Inspect interactive UI Automation elements (with short cached refs e1..eN) of a window.
 
     Uses a persistent STA IUIAutomation worker with CacheRequest and short-TTL caching.
+    Set dom_only=True on browsers to skip toolbar/chrome nodes and return page elements faster.
     """
     return await gui_get_ui_tree(
         title_contains=title_contains,
@@ -327,16 +380,20 @@ async def win_ui_tree(
 
 @tool
 async def win_screenshot(
-    scale: float = 0.7,
-    quality: int = 75,
+    scale: float = 0.6,
+    quality: int = 65,
     region: str = "",
     window_title: str = "",
     save_path: str = "",
     include_base64: bool = True,
     draw_cursor: bool = True,
 ) -> dict[str, Any]:
-    """Capture a fast mss JPEG screenshot of the desktop, a window, or a region ('x,y,w,h')."""
-    settings = Settings.from_env()
+    """Capture a fast mss JPEG screenshot of the desktop, a window, or a region ('x,y,w,h').
+
+    Defaults to scale=0.6, quality=65 to keep tunnel transfer and vision token latency low.
+    Pass window_title or region when inspecting a single app instead of the full screen.
+    """
+    settings = _get_settings()
     return await gui_take_screenshot(
         scale=scale,
         quality=quality,
@@ -362,8 +419,8 @@ async def win_click(
     ref: str = "",
     use_uia_invoke: bool = False,
 ) -> dict[str, Any]:
-    """Click the mouse by cached ref ('e1'), targeted UIA element_name, or screen (x, y)."""
-    settings = Settings.from_env()
+    """Click the mouse by cached ref ('e1' — fastest), targeted element_name, or screen (x, y)."""
+    settings = _get_settings()
     return await gui_click(
         x=x,
         y=y,
@@ -388,7 +445,7 @@ async def win_type(
     interval: float = 0.004,
 ) -> dict[str, Any]:
     """Type or paste text into the focused Windows control (batched SendInput or clipboard)."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await gui_type_text(
         text=text,
         press_enter=press_enter,
@@ -402,7 +459,7 @@ async def win_type(
 @tool
 async def win_hotkey(keys: list[str]) -> dict[str, Any]:
     """Press a keyboard key or chord on Windows, e.g. ['enter'], ['ctrl', 'c']."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await gui_press_hotkey(keys=keys, settings=settings)
 
 
@@ -414,7 +471,7 @@ async def win_scroll(
     horizontal: bool = False,
 ) -> dict[str, Any]:
     """Scroll the mouse wheel up (clicks > 0) or down (clicks < 0), optionally at (x, y)."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await gui_scroll(clicks=clicks, x=x, y=y, horizontal=horizontal, settings=settings)
 
 
@@ -428,7 +485,7 @@ async def win_drag(
     button: str = "left",
 ) -> dict[str, Any]:
     """Drag the mouse smoothly from (start_x, start_y) to (end_x, end_y) on the Windows desktop."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await gui_drag(
         start_x=start_x,
         start_y=start_y,
@@ -449,7 +506,7 @@ async def win_launch_app(
     wait_timeout_seconds: float = 10.0,
 ) -> dict[str, Any]:
     """Launch a Windows desktop app visibly and optionally wait for its window to appear."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await gui_launch_app(
         target=target,
         arguments=arguments,
@@ -465,10 +522,10 @@ async def win_open_url(
     url: str,
     browser: str = "brave",
     new_window: bool = False,
-    wait_seconds: float = 1.2,
+    wait_seconds: float = 0.6,
 ) -> dict[str, Any]:
     """Open a URL in Brave (default, ad-free), Chrome, Edge, or the default browser."""
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await gui_open_url(
         url=url,
         browser=browser,
@@ -491,13 +548,13 @@ async def win_browser_action(
 ) -> dict[str, Any]:
     """Navigate Brave (default) or Chrome/Edge and control sites like YouTube.
 
-    Actions: goto, new_tab, close_tab, switch_tab, back, forward, reload, find,
-    scroll_page, read_page_text (extracts webpage text, comments, and clickable links
-    directly from the browser DOM), youtube_search, youtube_play_pause, youtube_mute,
-    youtube_fullscreen, youtube_theater, youtube_seek_forward, youtube_seek_back,
-    youtube_captions, youtube_next.
+    Prefer action='read_page_text' over screenshots when reading webpage text, comments,
+    or links directly from the browser DOM. Actions: goto, new_tab, close_tab, switch_tab,
+    back, forward, reload, find, scroll_page, read_page_text, youtube_search,
+    youtube_play_pause, youtube_mute, youtube_fullscreen, youtube_theater,
+    youtube_seek_forward, youtube_seek_back, youtube_captions, youtube_next.
     """
-    settings = Settings.from_env()
+    settings = _get_settings()
     return await gui_browser_action(
         action=action,
         browser=browser,
@@ -606,7 +663,7 @@ def main() -> None:
         help="Override MCP_TRANSPORT",
     )
     args = parser.parse_args()
-    settings = Settings.from_env()
+    settings = _get_settings()
     transport = args.transport or settings.mcp_transport
 
     if transport == "stdio":

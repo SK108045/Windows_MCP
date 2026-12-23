@@ -517,6 +517,15 @@ class OwnerOAuthProvider:
                 refresh_token=refresh_token.token,
             )
 
+    def _evict_expired_or_oldest_token(self, now: float) -> None:
+        expired = [k for k, (_, until) in self._access_token_cache.items() if until <= now]
+        for key in expired:
+            self._access_token_cache.pop(key, None)
+        if len(self._access_token_cache) >= ACCESS_TOKEN_CACHE_MAX_SIZE:
+            oldest_key = next(iter(self._access_token_cache), None)
+            if oldest_key is not None:
+                self._access_token_cache.pop(oldest_key, None)
+
     async def load_access_token(self, token: str) -> AccessToken | None:
         token_hash = _hash(token)
         now = time.time()
@@ -544,7 +553,7 @@ class OwnerOAuthProvider:
             subject=OWNER_SUBJECT,
         )
         if len(self._access_token_cache) >= ACCESS_TOKEN_CACHE_MAX_SIZE:
-            self._access_token_cache.clear()
+            self._evict_expired_or_oldest_token(now)
         self._access_token_cache[token_hash] = (
             access_token,
             min(float(row["expires_at"]), now + ACCESS_TOKEN_CACHE_TTL_SECONDS),
