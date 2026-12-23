@@ -171,3 +171,21 @@ Run locally via `python scripts/benchmark_gui.py --mode after`:
 - **New tools not showing in Gemini Enterprise:** Open your Windows MCP connector settings in Gemini Enterprise and refresh/enable the newly exposed `win_*` tools.
 - **Hidden Background Mode:** Scheduled Tasks launch windowless via `.venv\Scripts\pythonw.exe scripts\run-hidden.pyw server` (and `ngrok`). Logs live in `%LOCALAPPDATA%\windows-mcp\logs\`.
 - **Emergency Stop:** Slam your mouse to the top-left corner `(0, 0)` or move your mouse/press a key during any `win_run_sequence` run to immediately halt automation.
+
+---
+
+## Faster agent loop
+
+Most of the time an agent spends is model turns, so the server now tries to need fewer of them
+and to send less per turn.
+
+- Screenshots are sent as MCP image content, not base64 text.
+- Results are compact JSON, sent once (no duplicate `structuredContent`).
+- UI elements are one line each: `ref type "name" (x,y) [value="..."] [disabled]`.
+- `win_snapshot` no longer includes a screenshot unless `include_screenshot=true`.
+- `win_run_sequence` waits for the screen to settle and returns the final elements by default.
+- Refs last 90 seconds (after 8 seconds only if the window title and position are unchanged),
+  are never reused, and are cleared by scroll and drag.
+- `read_page_text` link refs can now be clicked.
+
+After updating, restart the server and reload the tools in your MCP client.

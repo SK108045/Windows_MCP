@@ -50,6 +50,7 @@ from .local_win import (
 )
 from .oauth import OwnerOAuthProvider, register_owner_routes
 from .preview import get_preview_manager, register_preview_routes
+from .results import ELEMENT_FORMAT, shaped
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -71,15 +72,19 @@ def build_server(**server_kwargs: Any) -> MCPServer:
         "Windows Terminal MCP",
         instructions=(
             "Local Windows PC terminal, filesystem, and high-speed desktop GUI automation tools "
-            "accessed over an authenticated connection. Prefer `win_snapshot` for 1-call context "
-            "and `win_run_sequence` to batch multi-step GUI workflows in a single round trip. "
+            "accessed over an authenticated connection. Each tool call is slow, so use as few "
+            "as possible. Put all known steps into ONE `win_run_sequence` call; it returns the "
+            "final screen elements, so do not call `win_snapshot` again afterwards. Use element "
+            "lists first and ask for screenshots only when the list is not enough. For files, "
+            "processes and settings, `win_exec` is usually faster than the GUI. "
+            f"Elements are listed as: {ELEMENT_FORMAT}. "
             "Use read-only inspection first; confirm destructive or security-sensitive changes "
             "with the user before executing them."
         ),
         **server_kwargs,
     )
     for function in _TOOL_FUNCTIONS:
-        server.add_tool(function)
+        server.add_tool(shaped(function), structured_output=False)
     return server
 
 
@@ -191,17 +196,33 @@ async def win_run_sequence(
     stop_on_error: bool = True,
     respect_user_input: bool = True,
     show_hud: bool = True,
-    final_snapshot: bool = False,
+    final_snapshot: bool = True,
     final_screenshot: bool = False,
 ) -> dict[str, Any]:
-    """Execute a validated batch of desktop GUI actions locally in ONE MCP round trip.
+    """Run many desktop actions in ONE call. Always prefer this over single-action tools.
 
-    Supported actions: focus_window, launch_app, open_url, open_path, click, double_click,
-    right_click, type, hotkey, scroll, drag, wait, wait_for_window, wait_for_element,
-    wait_for_change, ui_tree, snapshot, screenshot, verify_window, verify_element.
-    Supports per-step retries, optional steps, and conditionals (if_window_exists,
-    if_window_not_exists, if_element_exists). Automatically yields if physical user input
-    is detected or the cursor moves to (0, 0).
+    Returns per-step status and, by default, the final screen's elements (final_snapshot),
+    so no follow-up snapshot is needed. Set final_screenshot=true to also get an image.
+
+    Each step is {"action": ..., plus only these fields}:
+    - focus_window / wait_for_window / verify_window: title_contains
+    - launch_app: target, arguments, wait_for_window
+    - open_url: url, browser, seconds        - open_path: target
+    - click / double_click / right_click: ref OR element_name (+control_type) OR x,y
+    - type: text, press_enter, clear_first, optional ref or element_name to click first
+    - hotkey: keys, e.g. ["ctrl","s"]        - scroll: clicks (negative = down), x, y
+    - drag: start_x, start_y, end_x, end_y   - wait: seconds
+    - wait_for_element / verify_element: element_name, window_title, timeout_seconds
+    - wait_for_change: timeout_seconds       - ui_tree / snapshot / screenshot
+    - browser_action: browser_cmd (goto, new_tab, close_tab, switch_tab, back, forward,
+      reload, find, scroll_page, read_page_text, youtube_search, youtube_play_pause),
+      url, query, direction, tab_index
+    Any step: retries, optional, if_window_exists, if_window_not_exists, if_element_exists.
+    Refs expire when a new window or page loads; inside a batch, target by element_name then.
+
+    Example: [{"action":"launch_app","target":"notepad.exe","wait_for_window":"Notepad"},
+              {"action":"type","text":"hello"}, {"action":"hotkey","keys":["ctrl","s"]}]
+    Stops if the user touches the mouse or keyboard.
     """
     settings = Settings.from_env()
     return await gui_run_sequence(
@@ -223,11 +244,14 @@ async def win_snapshot(
     max_depth: int = 6,
     max_elements: int = 150,
     interactive_only: bool = True,
-    include_screenshot: bool = True,
+    include_screenshot: bool = False,
     scale: float = 0.6,
     quality: int = 65,
 ) -> dict[str, Any]:
-    """Capture window metadata, cached UIA refs (e1..eN), and fast mss screenshot in one call."""
+    """List a window's clickable elements with refs (e1..eN). Fast and small.
+
+    Set include_screenshot=true only if the element list is not enough (images are slow).
+    """
     settings = Settings.from_env()
     return await gui_snapshot(
         title_contains=title_contains,
