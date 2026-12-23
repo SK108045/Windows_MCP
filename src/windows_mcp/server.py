@@ -1,4 +1,4 @@
-"""OAuth-protected MCP tools for controlling a local Windows PC terminal and files."""
+"""OAuth-protected MCP tools for controlling a local Windows PC terminal, files, and desktop GUI."""
 
 from __future__ import annotations
 
@@ -20,6 +20,23 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, request_response
 
 from .config import Settings
+from .desktop_worker import get_desktop_worker, shutdown_desktop_worker
+from .gui_win import (
+    gui_browser_action,
+    gui_click,
+    gui_drag,
+    gui_focus_window,
+    gui_get_ui_tree,
+    gui_launch_app,
+    gui_list_windows,
+    gui_open_url,
+    gui_press_hotkey,
+    gui_run_sequence,
+    gui_scroll,
+    gui_snapshot,
+    gui_take_screenshot,
+    gui_type_text,
+)
 from .local_win import (
     execute_windows_command,
     get_local_file_info,
@@ -32,6 +49,7 @@ from .local_win import (
     write_local_files,
 )
 from .oauth import OwnerOAuthProvider, register_owner_routes
+from .preview import get_preview_manager, register_preview_routes
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -52,9 +70,11 @@ def build_server(**server_kwargs: Any) -> MCPServer:
     server = MCPServer(
         "Windows Terminal MCP",
         instructions=(
-            "Local Windows PC terminal and filesystem tools accessed over an authenticated "
-            "connection. Use read-only inspection first; confirm destructive or security-sensitive "
-            "changes with the user before executing them."
+            "Local Windows PC terminal, filesystem, and high-speed desktop GUI automation tools "
+            "accessed over an authenticated connection. Prefer `win_snapshot` for 1-call context "
+            "and `win_run_sequence` to batch multi-step GUI workflows in a single round trip. "
+            "Use read-only inspection first; confirm destructive or security-sensitive changes "
+            "with the user before executing them."
         ),
         **server_kwargs,
     )
@@ -161,6 +181,336 @@ async def win_get_file_info(path: str) -> dict[str, Any]:
     return await get_local_file_info(path, settings=settings)
 
 
+# ---------------------------------------------------------------------------
+# High-Speed Desktop GUI Automation Tools (Persistent STA Worker)
+# ---------------------------------------------------------------------------
+@tool
+async def win_run_sequence(
+    steps: list[dict[str, Any]],
+    timeout_seconds: float = 45.0,
+    stop_on_error: bool = True,
+    respect_user_input: bool = True,
+    show_hud: bool = True,
+    final_snapshot: bool = False,
+    final_screenshot: bool = False,
+) -> dict[str, Any]:
+    """Execute a validated batch of desktop GUI actions locally in ONE MCP round trip.
+
+    Supported actions: focus_window, launch_app, open_url, open_path, click, double_click,
+    right_click, type, hotkey, scroll, drag, wait, wait_for_window, wait_for_element,
+    wait_for_change, ui_tree, snapshot, screenshot, verify_window, verify_element.
+    Supports per-step retries, optional steps, and conditionals (if_window_exists,
+    if_window_not_exists, if_element_exists). Automatically yields if physical user input
+    is detected or the cursor moves to (0, 0).
+    """
+    settings = Settings.from_env()
+    return await gui_run_sequence(
+        steps=steps,
+        timeout_seconds=timeout_seconds,
+        stop_on_error=stop_on_error,
+        respect_user_input=respect_user_input,
+        show_hud=show_hud,
+        final_snapshot=final_snapshot,
+        final_screenshot=final_screenshot,
+        settings=settings,
+    )
+
+
+@tool
+async def win_snapshot(
+    title_contains: str = "",
+    hwnd: int = 0,
+    max_depth: int = 6,
+    max_elements: int = 150,
+    interactive_only: bool = True,
+    include_screenshot: bool = True,
+    scale: float = 0.6,
+    quality: int = 65,
+) -> dict[str, Any]:
+    """Capture window metadata, cached UIA refs (e1..eN), and fast mss screenshot in one call."""
+    settings = Settings.from_env()
+    return await gui_snapshot(
+        title_contains=title_contains,
+        hwnd=hwnd,
+        max_depth=max_depth,
+        max_elements=max_elements,
+        interactive_only=interactive_only,
+        include_screenshot=include_screenshot,
+        scale=scale,
+        quality=quality,
+        settings=settings,
+    )
+
+
+@tool
+async def win_preview_control(
+    action: str = "status",
+    fps: int | None = None,
+    scale: float | None = None,
+    quality: int | None = None,
+) -> dict[str, Any]:
+    """Start, stop, or inspect the optional on-demand OAuth-protected MJPEG /preview viewer.
+
+    action must be 'status', 'start', or 'stop'. Ephemeral (never recorded) and off by default.
+    """
+    settings = Settings.from_env()
+    mgr = get_preview_manager(
+        owner_password=settings.oauth_owner_password,
+        enabled_by_default=settings.preview_enabled_by_default,
+        default_fps=settings.preview_default_fps,
+        max_fps=settings.preview_max_fps,
+        default_scale=settings.preview_default_scale,
+        default_quality=settings.preview_default_quality,
+        idle_timeout_seconds=settings.preview_idle_timeout_seconds,
+    )
+    act = action.strip().lower()
+    if act == "start":
+        mgr.start(fps=fps, scale=scale, quality=quality)
+    elif act == "stop":
+        mgr.stop()
+    elif act != "status":
+        raise ValueError("action must be 'status', 'start', or 'stop'.")
+    return mgr.status(public_url=settings.public_url)
+
+
+@tool
+async def win_list_windows(
+    only_visible: bool = True,
+    title_contains: str = "",
+) -> dict[str, Any]:
+    """List open Windows desktop windows with hwnd, title, process name, rect, and active state."""
+    return await gui_list_windows(only_visible=only_visible, title_contains=title_contains)
+
+
+@tool
+async def win_focus_window(
+    title_contains: str = "",
+    hwnd: int = 0,
+    restore_if_minimized: bool = True,
+) -> dict[str, Any]:
+    """Bring a Windows desktop window to the foreground by partial title or hwnd."""
+    settings = Settings.from_env()
+    return await gui_focus_window(
+        title_contains=title_contains,
+        hwnd=hwnd,
+        restore_if_minimized=restore_if_minimized,
+        settings=settings,
+    )
+
+
+@tool
+async def win_ui_tree(
+    title_contains: str = "",
+    hwnd: int = 0,
+    max_depth: int = 6,
+    max_elements: int = 200,
+    interactive_only: bool = True,
+    timeout_seconds: float = 4.0,
+    use_cache: bool = True,
+    dom_only: bool = False,
+) -> dict[str, Any]:
+    """Inspect interactive UI Automation elements (with short cached refs e1..eN) of a window.
+
+    Uses a persistent STA IUIAutomation worker with CacheRequest and short-TTL caching.
+    """
+    return await gui_get_ui_tree(
+        title_contains=title_contains,
+        hwnd=hwnd,
+        max_depth=max_depth,
+        max_elements=max_elements,
+        interactive_only=interactive_only,
+        timeout_seconds=timeout_seconds,
+        use_cache=use_cache,
+        dom_only=dom_only,
+    )
+
+
+@tool
+async def win_screenshot(
+    scale: float = 0.7,
+    quality: int = 75,
+    region: str = "",
+    window_title: str = "",
+    save_path: str = "",
+    include_base64: bool = True,
+    draw_cursor: bool = True,
+) -> dict[str, Any]:
+    """Capture a fast mss JPEG screenshot of the desktop, a window, or a region ('x,y,w,h')."""
+    settings = Settings.from_env()
+    return await gui_take_screenshot(
+        scale=scale,
+        quality=quality,
+        region=region,
+        window_title=window_title,
+        save_path=save_path,
+        include_base64=include_base64,
+        draw_cursor=draw_cursor,
+        settings=settings,
+    )
+
+
+@tool
+async def win_click(
+    x: int = -1,
+    y: int = -1,
+    button: str = "left",
+    clicks: int = 1,
+    window_title: str = "",
+    element_name: str = "",
+    control_type: str = "",
+    exact_match: bool = False,
+    ref: str = "",
+    use_uia_invoke: bool = False,
+) -> dict[str, Any]:
+    """Click the mouse by cached ref ('e1'), targeted UIA element_name, or screen (x, y)."""
+    settings = Settings.from_env()
+    return await gui_click(
+        x=x,
+        y=y,
+        button=button,
+        clicks=clicks,
+        window_title=window_title,
+        element_name=element_name,
+        control_type=control_type,
+        exact_match=exact_match,
+        ref=ref,
+        use_uia_invoke=use_uia_invoke,
+        settings=settings,
+    )
+
+
+@tool
+async def win_type(
+    text: str,
+    press_enter: bool = False,
+    clear_first: bool = False,
+    use_clipboard: bool = True,
+    interval: float = 0.004,
+) -> dict[str, Any]:
+    """Type or paste text into the focused Windows control (batched SendInput or clipboard)."""
+    settings = Settings.from_env()
+    return await gui_type_text(
+        text=text,
+        press_enter=press_enter,
+        clear_first=clear_first,
+        use_clipboard=use_clipboard,
+        interval=interval,
+        settings=settings,
+    )
+
+
+@tool
+async def win_hotkey(keys: list[str]) -> dict[str, Any]:
+    """Press a keyboard key or chord on Windows, e.g. ['enter'], ['ctrl', 'c']."""
+    settings = Settings.from_env()
+    return await gui_press_hotkey(keys=keys, settings=settings)
+
+
+@tool
+async def win_scroll(
+    clicks: int,
+    x: int = -1,
+    y: int = -1,
+    horizontal: bool = False,
+) -> dict[str, Any]:
+    """Scroll the mouse wheel up (clicks > 0) or down (clicks < 0), optionally at (x, y)."""
+    settings = Settings.from_env()
+    return await gui_scroll(clicks=clicks, x=x, y=y, horizontal=horizontal, settings=settings)
+
+
+@tool
+async def win_drag(
+    start_x: int,
+    start_y: int,
+    end_x: int,
+    end_y: int,
+    duration: float = 0.25,
+    button: str = "left",
+) -> dict[str, Any]:
+    """Drag the mouse smoothly from (start_x, start_y) to (end_x, end_y) on the Windows desktop."""
+    settings = Settings.from_env()
+    return await gui_drag(
+        start_x=start_x,
+        start_y=start_y,
+        end_x=end_x,
+        end_y=end_y,
+        duration=duration,
+        button=button,
+        settings=settings,
+    )
+
+
+@tool
+async def win_launch_app(
+    target: str,
+    arguments: str = "",
+    working_directory: str = "",
+    wait_for_window: str = "",
+    wait_timeout_seconds: float = 10.0,
+) -> dict[str, Any]:
+    """Launch a Windows desktop app visibly and optionally wait for its window to appear."""
+    settings = Settings.from_env()
+    return await gui_launch_app(
+        target=target,
+        arguments=arguments,
+        working_directory=working_directory,
+        wait_for_window=wait_for_window,
+        wait_timeout_seconds=wait_timeout_seconds,
+        settings=settings,
+    )
+
+
+@tool
+async def win_open_url(
+    url: str,
+    browser: str = "brave",
+    new_window: bool = False,
+    wait_seconds: float = 1.2,
+) -> dict[str, Any]:
+    """Open a URL in Brave (default, ad-free), Chrome, Edge, or the default browser."""
+    settings = Settings.from_env()
+    return await gui_open_url(
+        url=url,
+        browser=browser,
+        new_window=new_window,
+        wait_seconds=wait_seconds,
+        settings=settings,
+    )
+
+
+@tool
+async def win_browser_action(
+    action: str,
+    browser: str = "brave",
+    url: str = "",
+    query: str = "",
+    direction: str = "down",
+    amount: int = 5,
+    tab_index: int = 0,
+    max_chars: int = 6000,
+) -> dict[str, Any]:
+    """Navigate Brave (default) or Chrome/Edge and control sites like YouTube.
+
+    Actions: goto, new_tab, close_tab, switch_tab, back, forward, reload, find,
+    scroll_page, read_page_text (extracts webpage text, comments, and clickable links
+    directly from the browser DOM), youtube_search, youtube_play_pause, youtube_mute,
+    youtube_fullscreen, youtube_theater, youtube_seek_forward, youtube_seek_back,
+    youtube_captions, youtube_next.
+    """
+    settings = Settings.from_env()
+    return await gui_browser_action(
+        action=action,
+        browser=browser,
+        url=url,
+        query=query,
+        direction=direction,
+        amount=amount,
+        tab_index=tab_index,
+        max_chars=max_chars,
+        settings=settings,
+    )
+
+
 def build_oauth_app(settings: Settings, security: TransportSecuritySettings) -> Any:
     resource_url = f"{settings.public_url}/mcp"
     provider = OwnerOAuthProvider(
@@ -171,6 +521,15 @@ def build_oauth_app(settings: Settings, security: TransportSecuritySettings) -> 
         allowed_redirect_hosts=settings.oauth_allowed_redirect_hosts,
         access_token_ttl=settings.oauth_access_token_ttl,
         refresh_token_ttl=settings.oauth_refresh_token_ttl,
+    )
+    preview_manager = get_preview_manager(
+        owner_password=settings.oauth_owner_password,
+        enabled_by_default=settings.preview_enabled_by_default,
+        default_fps=settings.preview_default_fps,
+        max_fps=settings.preview_max_fps,
+        default_scale=settings.preview_default_scale,
+        default_quality=settings.preview_default_quality,
+        idle_timeout_seconds=settings.preview_idle_timeout_seconds,
     )
     server = build_server(
         auth_server_provider=provider,
@@ -183,6 +542,7 @@ def build_oauth_app(settings: Settings, security: TransportSecuritySettings) -> 
         ),
     )
     register_owner_routes(server, provider)
+    register_preview_routes(server, provider, preview_manager)
 
     # Stateless Streamable HTTP avoids session credential mismatch when Gemini
     # reconnects or rotates dynamic clients.
@@ -225,9 +585,12 @@ def build_oauth_app(settings: Settings, security: TransportSecuritySettings) -> 
     async def _lifespan(starlette_app: Any) -> AsyncIterator[Any]:
         async with original_lifespan(starlette_app) as state:
             prewarm_default_shell(settings)
+            get_desktop_worker().start()
             try:
                 yield state
             finally:
+                preview_manager.stop()
+                shutdown_desktop_worker()
                 await shutdown_warm_shells()
 
     app.router.lifespan_context = _lifespan

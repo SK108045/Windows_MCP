@@ -14,6 +14,7 @@ import os
 import platform
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from datetime import UTC, datetime
@@ -28,6 +29,11 @@ MAX_BATCH_FILES = 50
 MAX_BATCH_TOTAL_BYTES = 20 * 1024 * 1024
 FILE_ATTRIBUTE_HIDDEN = 0x2
 _WARM_READY_MARKER = b"__WINMCP_WARM_READY__"
+_SUBPROCESS_KWARGS: dict[str, Any] = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW}
+    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW")
+    else {}
+)
 
 
 def _is_admin() -> bool:
@@ -176,6 +182,7 @@ async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
                 str(process.pid),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                **_SUBPROCESS_KWARGS,
             )
             await asyncio.wait_for(killer.wait(), timeout=10)
             return
@@ -233,6 +240,7 @@ class _WarmPowerShellPool:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **_SUBPROCESS_KWARGS,
             )
             assert proc.stdin is not None
             assert proc.stdout is not None
@@ -437,6 +445,7 @@ async def execute_windows_command(
             cwd=str(cwd),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_SUBPROCESS_KWARGS,
         )
 
     assert process.stdout is not None

@@ -4,15 +4,20 @@ build-backend = "hatchling.build"
 
 [project]
 name = "windows-terminal-mcp"
-version = "0.1.0"
-description = "OAuth-protected local Windows PC terminal and filesystem MCP server for Gemini Enterprise and remote AI clients"
+version = "0.3.0"
+description = "OAuth-protected local Windows PC terminal, filesystem, high-speed desktop GUI automation, and on-demand live preview MCP server"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Oraforge Technologies" }]
 dependencies = [
   "mcp>=2,<3",
+  "mss>=10.0",
+  "pillow>=10.0",
+  "psutil>=7.0",
+  "pyperclip>=1.9",
   "python-dotenv>=1.0",
+  "pywinauto>=0.6.8",
   "uvicorn[standard]>=0.30",
 ]
 
