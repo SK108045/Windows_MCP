@@ -545,14 +545,21 @@ async def win_browser_action(
     amount: int = 5,
     tab_index: int = 0,
     max_chars: int = 6000,
+    text: str = "",
+    role: str = "",
+    exact_match: bool = False,
+    ref: str = "",
+    press_enter: bool = False,
+    clear_first: bool = True,
+    timeout_seconds: float = 2.0,
+    poll_interval_ms: int = 75,
 ) -> dict[str, Any]:
-    """Navigate Brave (default) or Chrome/Edge and control sites like YouTube.
+    """Navigate browsers and interact with the page accessibility DOM.
 
-    Prefer action='read_page_text' over screenshots when reading webpage text, comments,
-    or links directly from the browser DOM. Actions: goto, new_tab, close_tab, switch_tab,
-    back, forward, reload, find, scroll_page, read_page_text, youtube_search,
-    youtube_play_pause, youtube_mute, youtube_fullscreen, youtube_theater,
-    youtube_seek_forward, youtube_seek_back, youtube_captions, youtube_next.
+    Actions include goto/new_tab/back/reload/read_page_text plus find_element,
+    wait_for_element, click_element and fill_element. For multi-step work, batch
+    browser_action steps inside win_run_sequence. Element refs are short-lived and
+    re-resolved before use, so stale references do not click replaced page controls.
     """
     settings = _get_settings()
     return await gui_browser_action(
@@ -564,6 +571,14 @@ async def win_browser_action(
         amount=amount,
         tab_index=tab_index,
         max_chars=max_chars,
+        text=text,
+        role=role,
+        exact_match=exact_match,
+        ref=ref,
+        press_enter=press_enter,
+        clear_first=clear_first,
+        timeout_seconds=timeout_seconds,
+        poll_interval_ms=poll_interval_ms,
         settings=settings,
     )
 

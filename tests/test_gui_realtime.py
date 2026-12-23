@@ -66,6 +66,79 @@ def test_validate_sequence_steps_valid() -> None:
     assert steps[2].clear_first is True
 
 
+def test_browser_role_normalization_and_name_matching() -> None:
+    from windows_mcp.desktop_worker import DesktopWorker
+
+    assert DesktopWorker._normalize_browser_role("textbox") == "edit"
+    assert DesktopWorker._normalize_browser_role("link") == "hyperlink"
+    assert DesktopWorker._normalize_browser_role("button") == "button"
+    assert DesktopWorker._browser_name_matches("Search YouTube", "search", False)
+    assert DesktopWorker._browser_name_matches("Search", "Search", True)
+    assert not DesktopWorker._browser_name_matches("Search YouTube", "search", True)
+    with pytest.raises(ValueError, match="Unsupported browser role"):
+        DesktopWorker._normalize_browser_role("not-a-browser-role")
+
+
+def test_browser_sequence_steps_are_validated() -> None:
+    steps = validate_sequence_steps(
+        [
+            {
+                "action": "browser_action",
+                "browser_cmd": "wait_for_element",
+                "query": "Search",
+                "control_type": "Edit",
+                "timeout_seconds": 3.0,
+                "poll_interval_ms": 50,
+            },
+            {
+                "action": "browser_action",
+                "browser_cmd": "fill_element",
+                "query": "Search",
+                "control_type": "Edit",
+                "text": "Windows MCP browser benchmark",
+                "clear_first": True,
+            },
+            {
+                "action": "browser_action",
+                "browser_cmd": "click_element",
+                "query": "Search",
+                "control_type": "Button",
+                "exact_match": True,
+            },
+        ]
+    )
+    assert len(steps) == 3
+    assert steps[0].browser_cmd == "wait_for_element"
+    assert steps[1].text == "Windows MCP browser benchmark"
+    assert steps[2].exact_match is True
+
+
+def test_browser_sequence_raises_when_wait_condition_is_not_met(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from windows_mcp.desktop_worker import DesktopWorker
+
+    worker = DesktopWorker.__new__(DesktopWorker)
+    monkeypatch.setattr(
+        worker,
+        "_browser_action",
+        lambda **_kwargs: {"ok": False, "error": "Element did not appear."},
+    )
+    step = validate_sequence_steps(
+        [
+            {
+                "action": "browser_action",
+                "browser_cmd": "wait_for_element",
+                "query": "Missing button",
+                "control_type": "Button",
+                "timeout_seconds": 0.2,
+            }
+        ]
+    )[0]
+    with pytest.raises(RuntimeError, match="Element did not appear"):
+        worker._execute_single_step(step, None)
+
+
 def test_validate_sequence_steps_rejects_empty_and_extra_fields() -> None:
     with pytest.raises(ValueError, match="non-empty"):
         validate_sequence_steps([])

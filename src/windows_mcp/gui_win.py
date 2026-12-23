@@ -224,6 +224,14 @@ async def gui_browser_action(
     amount: int = 5,
     tab_index: int = 0,
     max_chars: int = 6000,
+    text: str = "",
+    role: str = "",
+    exact_match: bool = False,
+    ref: str = "",
+    press_enter: bool = False,
+    clear_first: bool = True,
+    timeout_seconds: float = 2.0,
+    poll_interval_ms: int = 75,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
     return await get_desktop_worker().browser_action(
@@ -235,6 +243,14 @@ async def gui_browser_action(
         amount=amount,
         tab_index=tab_index,
         max_chars=max_chars,
+        text=text,
+        role=role,
+        exact_match=exact_match,
+        ref=ref,
+        press_enter=press_enter,
+        clear_first=clear_first,
+        timeout_seconds=timeout_seconds,
+        poll_interval_ms=poll_interval_ms,
         settings=settings,
     )
 

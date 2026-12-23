@@ -293,6 +293,7 @@ UIA_AUTOMATION_ID_PROP = 30011
 UIA_BOUNDING_RECT_PROP = 30001
 UIA_IS_ENABLED_PROP = 30010
 UIA_VALUE_VALUE_PROP = 30045
+UIA_HAS_KEYBOARD_FOCUS_PROP = 30008
 UIA_TOGGLE_STATE_PROP = 30086
 UIA_INVOKE_PATTERN = 10000
 UIA_VALUE_PATTERN = 10002
@@ -564,7 +565,7 @@ class _AutomationHUD:
         self._label: str = "MCP Automation Active"
         self._lock = threading.Lock()
 
-    def show(self, label: str = "MCP Automation Active  •  Move mouse to stop") -> None:
+    def show(self, label: str = "MCP Automation Active  â€¢  Move mouse to stop") -> None:
         if not IS_WINDOWS:
             return
         with self._lock:
@@ -779,6 +780,10 @@ class DesktopWorker:
         self._cancel_event = threading.Event()
         self._sequence_running = False
         self._sequence_lock = threading.Lock()
+        self._browser_ref_counter = 0
+        # Refs store selectors, not COM elements. Each use re-resolves in the live
+        # accessibility DOM so SPA rerenders cannot leave stale element pointers.
+        self._browser_refs: dict[str, dict[str, Any]] = {}
 
         # Worker-thread-owned objects (only touched on STA worker thread!)
         self._uia: Any = None
@@ -2082,6 +2087,450 @@ class DesktopWorker:
             "interactive_links": links,
         }
 
+    @staticmethod
+    def _normalize_browser_role(role: str) -> str:
+        """Map common web roles to Windows UI Automation control types."""
+        value = (role or "").strip().lower().replace("_", " ")
+        aliases = {
+            "textbox": "edit",
+            "text box": "edit",
+            "input": "edit",
+            "searchbox": "edit",
+            "search box": "edit",
+            "link": "hyperlink",
+            "a": "hyperlink",
+            "checkbox": "checkbox",
+            "combobox": "combobox",
+            "select": "combobox",
+        }
+        normalized = aliases.get(value, value)
+        if normalized and normalized not in UIA_NAME_TO_CONTROL_TYPE:
+            raise ValueError(
+                f"Unsupported browser role {role!r}. Use a UIA role such as "
+                "Button, Edit, Hyperlink, CheckBox, ComboBox, TabItem, or Text."
+            )
+        return normalized
+
+    @staticmethod
+    def _browser_name_matches(name: str, query: str, exact_match: bool) -> bool:
+        if not query:
+            return True
+        candidate = (name or "").strip().casefold()
+        needle = query.strip().casefold()
+        return candidate == needle if exact_match else needle in candidate
+
+    def _find_browser_elements(
+        self,
+        *,
+        title_contains: str = "Brave",
+        hwnd: int = 0,
+        query: str = "",
+        role: str = "",
+        exact_match: bool = False,
+        max_results: int = 10,
+        timeout_seconds: float = 2.0,
+    ) -> tuple[int, dict[str, Any], list[tuple[CachedElement, Any]]]:
+        """Find visible page elements in the browser's accessibility DOM (not chrome)."""
+        target = self._resolve_hwnd(title_contains=title_contains, hwnd=hwnd)
+        win_meta = _window_info(target, win32gui.GetForegroundWindow())
+        if self._uia is None:
+            raise RuntimeError("IUIAutomation COM client is unavailable.")
+
+        role_name = self._normalize_browser_role(role)
+        role_id = UIA_NAME_TO_CONTROL_TYPE.get(role_name, 0)
+        root = self._uia.ElementFromHandle(target)
+        cache_request = self._build_cache_request(include_children=False)
+
+        # Browsers expose the web content as a Document subtree. Restricting the
+        # search to it prevents a page query like "Search" from matching Brave chrome.
+        document_condition = self._uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, 50030)
+        document = root.FindFirstBuildCache(
+            self._uia_mod.TreeScope_Descendants,
+            document_condition,
+            cache_request,
+        )
+        # Never fall back to the top-level browser window: that would expose
+        # the address bar and toolbar as false page-DOM matches while a page loads.
+        if not document:
+            return target, win_meta, []
+        search_root = document
+
+        conditions = []
+        if role_id:
+            conditions.append(self._uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, role_id))
+        if query and exact_match:
+            conditions.append(self._uia.CreatePropertyCondition(UIA_NAME_PROP, query.strip()))
+        if not conditions:
+            condition = self._uia.CreateTrueCondition()
+        elif len(conditions) == 1:
+            condition = conditions[0]
+        else:
+            condition = self._uia.CreateAndCondition(*conditions)
+
+        arr = search_root.FindAllBuildCache(
+            self._uia_mod.TreeScope_Descendants, condition, cache_request
+        )
+        matches: list[tuple[CachedElement, Any]] = []
+        max_scan = min(int(arr.Length), 1800) if arr else 0
+        deadline = time.monotonic() + max(0.2, min(float(timeout_seconds), 8.0))
+        for index in range(max_scan):
+            if time.monotonic() >= deadline or len(matches) >= max(1, min(max_results, 50)):
+                break
+            try:
+                element = arr.GetElement(index)
+                cached = self._extract_cached_element(element, index, 1)
+                if cached is None or not cached.enabled:
+                    continue
+                if role_name and cached.control_type.lower() != role_name:
+                    continue
+                if not self._browser_name_matches(
+                    cached.name or cached.automation_id, query, exact_match
+                ):
+                    continue
+                matches.append((cached, element))
+            except Exception:
+                continue
+        return target, win_meta, matches
+
+    def _store_browser_ref(
+        self,
+        hwnd: int,
+        title: str,
+        element: CachedElement,
+    ) -> str:
+        self._browser_ref_counter += 1
+        ref = f"b{self._browser_ref_counter}"
+        self._browser_refs[ref] = {
+            "hwnd": hwnd,
+            "title": title,
+            "query": element.name,
+            "role": element.control_type,
+            "created_at": time.monotonic(),
+        }
+        # Keep the cache bounded even during long-lived browser sessions.
+        if len(self._browser_refs) > 256:
+            oldest = sorted(
+                self._browser_refs,
+                key=lambda key: self._browser_refs[key]["created_at"],
+            )[:128]
+            for key in oldest:
+                self._browser_refs.pop(key, None)
+        return ref
+
+    def _resolve_browser_selector(
+        self,
+        *,
+        title_hint: str,
+        query: str,
+        role: str,
+        ref: str,
+    ) -> tuple[str, str, bool]:
+        if not ref:
+            if not query.strip():
+                raise ValueError("Browser element action requires query or a fresh browser ref.")
+            return query, role, False
+        cached = self._browser_refs.get(ref)
+        if cached is None:
+            raise ValueError(f"Browser ref {ref!r} is unknown or expired; run find_element again.")
+        if time.monotonic() - float(cached["created_at"]) > 8.0:
+            self._browser_refs.pop(ref, None)
+            raise ValueError(f"Browser ref {ref!r} expired; run find_element again.")
+        hwnd = int(cached["hwnd"])
+        if not win32gui.IsWindow(hwnd):
+            self._browser_refs.pop(ref, None)
+            raise ValueError(f"Browser ref {ref!r} refers to a closed window.")
+        current_title = (win32gui.GetWindowText(hwnd) or "").strip()
+        if current_title != cached["title"]:
+            self._browser_refs.pop(ref, None)
+            raise ValueError(
+                f"Browser ref {ref!r} is stale after navigation; find the element again."
+            )
+        if title_hint and title_hint.lower() not in current_title.lower():
+            raise ValueError(f"Browser ref {ref!r} belongs to a different browser window.")
+        return str(cached["query"]), str(cached["role"]), True
+
+    def _browser_element_value(self, element: Any, cached: CachedElement) -> str:
+        """Return live ValuePattern text when exposed by a browser control."""
+        try:
+            current = element.GetCurrentPropertyValue(UIA_VALUE_VALUE_PROP)
+            if isinstance(current, str):
+                return current[:1000]
+        except Exception:
+            pass
+        try:
+            pattern = element.GetCurrentPattern(UIA_VALUE_PATTERN)
+            if pattern:
+                value_pattern = pattern.QueryInterface(self._uia_mod.IUIAutomationValuePattern)
+                current = value_pattern.CurrentValue
+                if isinstance(current, str):
+                    return current[:1000]
+        except Exception:
+            pass
+        return cached.value[:1000]
+
+    def _browser_dom_find(
+        self,
+        *,
+        title_hint: str,
+        query: str,
+        role: str,
+        exact_match: bool,
+        max_results: int,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        hwnd, win_meta, matches = self._find_browser_elements(
+            title_contains=title_hint,
+            query=query,
+            role=role,
+            exact_match=exact_match,
+            max_results=max_results,
+            timeout_seconds=timeout_seconds,
+        )
+        items = []
+        for cached, element in matches:
+            ref = self._store_browser_ref(hwnd, win_meta["title"], cached)
+            item = {**cached.to_dict(), "ref": ref}
+            if cached.control_type in {"Edit", "ComboBox", "Document"}:
+                item["value"] = self._browser_element_value(element, cached)
+            items.append(item)
+        return {
+            "ok": True,
+            "action": "find_element",
+            "window": win_meta,
+            "query": query,
+            "role": self._normalize_browser_role(role),
+            "count": len(items),
+            "matches": items,
+        }
+
+    def _browser_dom_click(
+        self,
+        *,
+        title_hint: str,
+        query: str,
+        role: str,
+        exact_match: bool,
+        ref: str,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        selector, selector_role, selector_exact = self._resolve_browser_selector(
+            title_hint=title_hint, query=query, role=role, ref=ref
+        )
+        deadline = time.monotonic() + max(0.1, min(float(timeout_seconds), 12.0))
+        hwnd = 0
+        win_meta: dict[str, Any] = {}
+        matches: list[tuple[CachedElement, Any]] = []
+        while time.monotonic() < deadline:
+            hwnd, win_meta, matches = self._find_browser_elements(
+                title_contains=title_hint,
+                query=selector,
+                role=selector_role,
+                exact_match=selector_exact or exact_match,
+                max_results=1,
+                timeout_seconds=min(1.0, timeout_seconds),
+            )
+            if matches:
+                break
+            time.sleep(0.025)
+        if not matches:
+            raise ValueError(
+                f"Browser element {selector!r} ({selector_role or 'any role'}) "
+                "was not found before timeout."
+            )
+        cached, element = matches[0]
+        if win32gui.GetForegroundWindow() != hwnd:
+            self._focus_window(hwnd=hwnd)
+        try:
+            pattern = element.GetCurrentPattern(UIA_INVOKE_PATTERN)
+            if pattern:
+                pattern.QueryInterface(self._uia_mod.IUIAutomationInvokePattern).Invoke()
+                self._record_auto_input()
+                method = "uia_invoke"
+            else:
+                result = self._click(
+                    x=cached.center_x,
+                    y=cached.center_y,
+                    button="left",
+                    clicks=1,
+                )
+                method = result["method"]
+        except Exception:
+            result = self._click(
+                x=cached.center_x,
+                y=cached.center_y,
+                button="left",
+                clicks=1,
+            )
+            method = result["method"]
+        self._browser_refs.clear()
+        return {
+            "ok": True,
+            "action": "click_element",
+            "query": selector,
+            "matched": cached.to_dict(),
+            "method": method,
+            "window": win_meta,
+        }
+
+    def _browser_dom_fill(
+        self,
+        *,
+        title_hint: str,
+        query: str,
+        role: str,
+        exact_match: bool,
+        ref: str,
+        value: str,
+        clear_first: bool,
+        press_enter: bool,
+        timeout_seconds: float,
+        settings: Settings | None,
+    ) -> dict[str, Any]:
+        self._check_failsafe()
+        selector, selector_role, selector_exact = self._resolve_browser_selector(
+            title_hint=title_hint, query=query, role=role or "Edit", ref=ref
+        )
+        hwnd, win_meta, matches = self._find_browser_elements(
+            title_contains=title_hint,
+            query=selector,
+            role=selector_role or "Edit",
+            exact_match=selector_exact or exact_match,
+            max_results=1,
+            timeout_seconds=timeout_seconds,
+        )
+        if not matches:
+            raise ValueError(
+                f"Browser input {selector!r} ({selector_role or 'Edit'}) was not found."
+            )
+        cached, element = matches[0]
+        if cached.control_type not in {"Edit", "ComboBox", "Document"}:
+            raise ValueError(f"Refusing to fill non-input browser element {cached.control_type!r}.")
+        if win32gui.GetForegroundWindow() != hwnd:
+            self._focus_window(hwnd=hwnd)
+        method = "uia_value"
+        value_set = False
+        if cached.control_type == "ComboBox":
+            # Chromium may report HasKeyboardFocus before the search input is
+            # genuinely focused. Always click the freshly resolved UIA bounds
+            # before batched Unicode input; never rely on a stale focus flag.
+            self._click(
+                x=cached.center_x,
+                y=cached.center_y,
+                button="left",
+                clicks=1,
+                settings=settings,
+            )
+            focus_deadline = time.monotonic() + 0.5
+            has_focus = False
+            while time.monotonic() < focus_deadline:
+                try:
+                    has_focus = bool(element.GetCurrentPropertyValue(UIA_HAS_KEYBOARD_FOCUS_PROP))
+                except Exception:
+                    has_focus = False
+                if has_focus:
+                    break
+                time.sleep(0.01)
+            if not has_focus:
+                raise RuntimeError(f"Browser input {selector!r} did not receive keyboard focus.")
+            self._type_text(
+                value,
+                press_enter=False,
+                clear_first=clear_first,
+                use_clipboard=False,
+                interval=0.0,
+                settings=settings,
+            )
+            method = "uia_bounds_unicode"
+        else:
+            try:
+                value_pattern = element.GetCurrentPattern(UIA_VALUE_PATTERN)
+                if not value_pattern:
+                    raise RuntimeError("ValuePattern unavailable.")
+                value_pattern.QueryInterface(self._uia_mod.IUIAutomationValuePattern).SetValue(
+                    value
+                )
+                value_set = True
+            except Exception:
+                # ContentEditable controls may not expose ValuePattern. Use the
+                # same live-focus + Unicode path as Chromium ComboBox inputs;
+                # browser DOM automation must not replace the user's clipboard.
+                try:
+                    element.SetFocus()
+                except Exception:
+                    pass
+                focus_deadline = time.monotonic() + 0.5
+                has_focus = False
+                while time.monotonic() < focus_deadline:
+                    try:
+                        has_focus = bool(
+                            element.GetCurrentPropertyValue(UIA_HAS_KEYBOARD_FOCUS_PROP)
+                        )
+                    except Exception:
+                        has_focus = False
+                    if has_focus:
+                        break
+                    time.sleep(0.01)
+                if not has_focus:
+                    self._click(
+                        x=cached.center_x,
+                        y=cached.center_y,
+                        button="left",
+                        clicks=1,
+                        settings=settings,
+                    )
+                    focus_deadline = time.monotonic() + 0.5
+                    has_focus = False
+                while not has_focus and time.monotonic() < focus_deadline:
+                    try:
+                        has_focus = bool(
+                            element.GetCurrentPropertyValue(UIA_HAS_KEYBOARD_FOCUS_PROP)
+                        )
+                    except Exception:
+                        has_focus = False
+                    if has_focus:
+                        break
+                    time.sleep(0.01)
+                if not has_focus:
+                    raise RuntimeError(
+                        f"Browser input {selector!r} did not receive keyboard focus."
+                    ) from None
+                self._type_text(
+                    value,
+                    press_enter=False,
+                    clear_first=clear_first,
+                    use_clipboard=False,
+                    interval=0.0,
+                    settings=settings,
+                )
+                method = "uia_focus_unicode"
+        # Chromium publishes ValuePattern changes asynchronously after SendInput.
+        # Poll the live property, not a stale cache or a blind fixed sleep.
+        verify_deadline = time.monotonic() + 0.8
+        current_value = self._browser_element_value(element, cached)
+        while current_value != value and time.monotonic() < verify_deadline:
+            time.sleep(0.025)
+            current_value = self._browser_element_value(element, cached)
+        value_verified = current_value == value
+        verification_method = "uia_value" if value_verified else ""
+        if not value_verified:
+            raise RuntimeError(
+                f"Browser input {selector!r} was filled but its value could not be verified."
+            )
+        if press_enter:
+            self._press_hotkey(["enter"], settings=settings)
+        self._browser_refs.clear()
+        return {
+            "ok": True,
+            "action": "fill_element",
+            "query": selector,
+            "length": len(value),
+            "method": method,
+            "value_verified": value_verified,
+            "verification_method": verification_method,
+            "value_set_by_uia": value_set,
+            "window": win_meta,
+        }
+
     def _browser_action(
         self,
         action: str,
@@ -2092,9 +2541,17 @@ class DesktopWorker:
         amount: int = 5,
         tab_index: int = 0,
         max_chars: int = 6000,
+        text: str = "",
+        role: str = "",
+        exact_match: bool = False,
+        ref: str = "",
+        press_enter: bool = False,
+        clear_first: bool = True,
+        timeout_seconds: float = 2.0,
+        poll_interval_ms: int = 75,
         settings: Settings | None = None,
     ) -> dict[str, Any]:
-        """High-level Brave/browser navigation & YouTube control helper."""
+        """Control browser navigation and its accessible page DOM."""
         from urllib.parse import quote_plus
 
         act = action.strip().lower()
@@ -2105,12 +2562,14 @@ class DesktopWorker:
         if act == "open_url" or (
             act == "goto" and not self._list_windows(True, title_hint)["windows"]
         ):
+            self._browser_refs.clear()
             return self._open_url(url=url, browser=browser, settings=settings)
 
         if act == "youtube_search":
             q = quote_plus(query.strip())
             if not q:
                 raise ValueError("youtube_search requires query.")
+            self._browser_refs.clear()
             return self._open_url(
                 url=f"https://www.youtube.com/results?search_query={q}",
                 browser=browser,
@@ -2130,6 +2589,7 @@ class DesktopWorker:
             time.sleep(0.05)
             self._type_text(url.strip(), press_enter=True, clear_first=False, use_clipboard=True)
             self._cache.invalidate()
+            self._browser_refs.clear()
             return {"ok": True, "action": act, "url": url.strip()}
         if act == "new_tab":
             self._press_hotkey(["ctrl", "t"])
@@ -2137,10 +2597,12 @@ class DesktopWorker:
                 time.sleep(0.1)
                 self._type_text(url.strip(), press_enter=True, use_clipboard=True)
             self._cache.invalidate()
+            self._browser_refs.clear()
             return {"ok": True, "action": act, "url": url.strip()}
         if act == "close_tab":
             self._press_hotkey(["ctrl", "w"])
             self._cache.invalidate()
+            self._browser_refs.clear()
             return {"ok": True, "action": act}
         if act == "switch_tab":
             if 1 <= int(tab_index) <= 8:
@@ -2150,18 +2612,22 @@ class DesktopWorker:
             else:
                 self._press_hotkey(["ctrl", "tab"])
             self._cache.invalidate()
+            self._browser_refs.clear()
             return {"ok": True, "action": act, "tab_index": tab_index, "direction": direction}
         if act == "back":
             self._press_hotkey(["alt", "left"])
             self._cache.invalidate()
+            self._browser_refs.clear()
             return {"ok": True, "action": act}
         if act == "forward":
             self._press_hotkey(["alt", "right"])
             self._cache.invalidate()
+            self._browser_refs.clear()
             return {"ok": True, "action": act}
         if act == "reload":
             self._press_hotkey(["ctrl", "r"])
             self._cache.invalidate()
+            self._browser_refs.clear()
             return {"ok": True, "action": act}
         if act == "find":
             if not query.strip():
@@ -2184,6 +2650,73 @@ class DesktopWorker:
             return {"ok": True, "action": act, "direction": d, "amount": amount}
         if act == "read_page_text":
             return self._read_page_text(title_contains=title_hint, max_chars=max_chars)
+        if act == "find_element":
+            if not query.strip() and not role.strip():
+                raise ValueError("find_element requires query or role.")
+            return self._browser_dom_find(
+                title_hint=title_hint,
+                query=query,
+                role=role,
+                exact_match=exact_match,
+                max_results=max(1, min(int(amount), 50)),
+                timeout_seconds=timeout_seconds,
+            )
+        if act == "wait_for_element":
+            started = time.perf_counter()
+            deadline = started + max(0.1, min(float(timeout_seconds), 15.0))
+            poll = max(0.025, min(int(poll_interval_ms) / 1000.0, 0.5))
+            last_error = ""
+            while time.perf_counter() < deadline:
+                try:
+                    found = self._browser_dom_find(
+                        title_hint=title_hint,
+                        query=query,
+                        role=role,
+                        exact_match=exact_match,
+                        max_results=1,
+                        timeout_seconds=min(1.0, timeout_seconds),
+                    )
+                    if found["count"]:
+                        return {
+                            **found,
+                            "action": act,
+                            "waited_ms": round((time.perf_counter() - started) * 1000, 2),
+                        }
+                except Exception as exc:
+                    last_error = str(exc)
+                time.sleep(poll)
+            return {
+                "ok": False,
+                "action": act,
+                "query": query,
+                "role": role,
+                "waited_ms": round((time.perf_counter() - started) * 1000, 2),
+                "error": last_error or "Element did not appear before timeout.",
+            }
+        if act == "click_element":
+            return self._browser_dom_click(
+                title_hint=title_hint,
+                query=query,
+                role=role,
+                exact_match=exact_match,
+                ref=ref,
+                timeout_seconds=timeout_seconds,
+            )
+        if act == "fill_element":
+            if not text:
+                raise ValueError("fill_element requires text (the value to enter).")
+            return self._browser_dom_fill(
+                title_hint=title_hint,
+                query=query,
+                role=role,
+                exact_match=exact_match,
+                ref=ref,
+                value=text,
+                clear_first=clear_first,
+                press_enter=press_enter,
+                timeout_seconds=timeout_seconds,
+                settings=settings,
+            )
 
         yt_keys: dict[str, list[str]] = {
             "youtube_play_pause": ["k"],
@@ -2230,16 +2763,29 @@ class DesktopWorker:
                 settings=settings,
             )
         if act == "browser_action":
-            return self._browser_action(
+            result = self._browser_action(
                 action=step.browser_cmd,
                 browser=step.browser,
                 url=step.url,
-                query=step.query or step.text,
+                query=step.query or (step.text if step.browser_cmd != "fill_element" else ""),
                 direction=step.direction,
                 amount=step.clicks if step.clicks else 5,
                 tab_index=step.tab_index,
+                text=step.text,
+                role=step.control_type,
+                exact_match=step.exact_match,
+                ref=step.ref,
+                press_enter=step.press_enter,
+                clear_first=step.clear_first,
+                timeout_seconds=step.timeout_seconds,
+                poll_interval_ms=step.poll_interval_ms,
                 settings=settings,
             )
+            if result.get("ok") is False:
+                raise RuntimeError(
+                    result.get("error") or f"Browser action {step.browser_cmd!r} did not succeed."
+                )
+            return result
         if act == "open_path":
             tgt = os.path.expandvars(step.target.strip())
             if not tgt:
@@ -2768,6 +3314,14 @@ class DesktopWorker:
         amount: int = 5,
         tab_index: int = 0,
         max_chars: int = 6000,
+        text: str = "",
+        role: str = "",
+        exact_match: bool = False,
+        ref: str = "",
+        press_enter: bool = False,
+        clear_first: bool = True,
+        timeout_seconds: float = 2.0,
+        poll_interval_ms: int = 75,
         settings: Settings | None = None,
     ) -> dict[str, Any]:
         return await self._call(
@@ -2780,6 +3334,14 @@ class DesktopWorker:
             amount,
             tab_index,
             max_chars,
+            text,
+            role,
+            exact_match,
+            ref,
+            press_enter,
+            clear_first,
+            timeout_seconds,
+            poll_interval_ms,
             settings,
         )
 

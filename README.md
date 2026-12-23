@@ -126,7 +126,7 @@ Windows desktop and Brave/Chromium browser automation.
 | --- | --- |
 | `win_run_sequence` | Execute up to 40 validated desktop/browser actions locally in **one MCP round trip** (`click`, `double_click`, `right_click`, `type`, `hotkey`, `scroll`, `drag`, `launch_app`, `open_url`, `open_path`, `browser_action`, `wait`, `wait_for_window`, `wait_for_element`, `wait_for_change`, `ui_tree`, `snapshot`, `screenshot`, `verify_window`, `verify_element`) with retries, conditionals, timeouts, active HUD indicator, and user-input preemption |
 | `win_snapshot` | Capture active window metadata, cached UIA element refs (`e1..eN`), and a fast `mss` JPEG screenshot in **one call** |
-| `win_browser_action` | High-level Brave (default, ad-free), Chrome, and Edge navigation (`goto`, `new_tab`, `close_tab`, `switch_tab`, `back`, `forward`, `reload`, `find`, `scroll_page`, `read_page_text` for webpage/YouTube comments & links, plus `youtube_search`, `youtube_play_pause`, `youtube_mute`, `youtube_fullscreen`, `youtube_theater`, `youtube_seek_forward`, `youtube_seek_back`, `youtube_captions`, `youtube_next`) |
+| win_browser_action | Brave/Chrome/Edge navigation and accessibility-DOM actions: find_element, wait_for_element, click_element, fill_element, read_page_text, plus existing tab/navigation and YouTube controls |
 | `win_open_url` | Open any URL directly in Brave (default), Chrome, Edge, or system default browser |
 | `win_list_windows` | List visible desktop windows (`hwnd`, title, process, bounding rect, active/minimized state) |
 | `win_focus_window` | Restore and bring a target window to the foreground |
@@ -139,6 +139,34 @@ Windows desktop and Brave/Chromium browser automation.
 | `win_launch_app` | Launch any desktop `.exe`/`.bat` visibly and wait for its window |
 | `win_preview_control` | Start, stop, or check status of the optional on-demand `/preview` MJPEG viewer |
 
+### Fast Browser Accessibility-DOM Actions
+
+The browser tool can query and operate the active page's Windows UI Automation
+accessibility tree without screenshots or coordinate guessing:
+
+- find_element: find by accessible name (substring or exact) and role (Button,
+  Edit, ComboBox, Hyperlink, TabItem, and other supported UIA roles).
+- wait_for_element: poll for a matching page element with a bounded timeout and
+  configurable polling interval.
+- click_element: re-resolve the live control and retry lookup until timeout; invokes
+  it through UIA, falling back to its current accessible bounds when needed.
+- fill_element: set Edit values with UIA ValuePattern; Chromium ComboBox inputs click
+  fresh accessible bounds, wait for HasKeyboardFocus, then batch Unicode SendInput.
+  The live Value property is verified; browser filling does not touch the clipboard.
+
+find_element returns short-lived bN references. A later click/fill re-resolves the
+accessible selector against the live page before acting; refs expire after 8 seconds
+and are cleared on navigation or mutation. Browser searches are scoped strictly to the
+page's Document subtree, never Brave's address bar or toolbar. These are accessible
+name/role selectors, not arbitrary CSS selectors or JavaScript execution.
+
+For multi-action flows, put browser_action steps in win_run_sequence so the full
+workflow uses one MCP round trip. Supported sequence fields include browser_cmd,
+query, control_type, exact_match, ref, text, clear_first, timeout_seconds, and
+poll_interval_ms. A typical sequence is: open YouTube; wait for the Search or ask
+a question ComboBox; fill it; click the Search Button; wait for a result Hyperlink;
+read page text; then optionally close the temporary tab.
+
 ### Architecture Highlights
 - **Persistent STA COM Worker (`DesktopWorker`):** Initializes `IUIAutomation` once on a dedicated daemon STA thread and uses `IUIAutomationCacheRequest` + targeted `FindFirst` lookups instead of slow recursive wrapper scans.
 - **Short-TTL Ref Cache (`e1`, `e2`, ...):** Caches plain element metadata (no stale COM references) for 8 seconds and automatically invalidates on `hwnd`, title, or window-rect changes.
