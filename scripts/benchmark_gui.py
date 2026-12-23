@@ -7,10 +7,11 @@ import asyncio
 import json
 import statistics
 import subprocess
-import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import psutil
 
@@ -19,7 +20,14 @@ def _stats(samples_ms: list[float]) -> dict[str, float]:
     s = sorted(samples_ms)
     n = len(s)
     if n == 0:
-        return {"count": 0, "avg_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "min_ms": 0.0, "max_ms": 0.0}
+        return {
+            "count": 0,
+            "avg_ms": 0.0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "min_ms": 0.0,
+            "max_ms": 0.0,
+        }
     p50 = statistics.median(s)
     p95_idx = min(n - 1, max(0, int(round(0.95 * (n - 1)))))
     return {
@@ -32,59 +40,77 @@ def _stats(samples_ms: list[float]) -> dict[str, float]:
     }
 
 
-def _launch_clean_notepad() -> tuple[int, int]:
-    """Launch a fresh Notepad window and return (pid, hwnd)."""
+def _launch_clean_notepad() -> tuple[int, Path, str]:
+    """Launch an isolated scratch file; never select or kill the user's existing Notepad."""
     import win32con
     import win32gui
-    import win32process
+
+    original_text = "Windows MCP benchmark scratch file. Safe to overwrite and restore."
+    scratch_dir = Path(tempfile.gettempdir()) / "windows-mcp-bench"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    scratch_path = scratch_dir / f"windows-mcp-bench-{uuid4().hex[:10]}.txt"
+    scratch_path.write_text(original_text, encoding="utf-8")
 
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = win32con.SW_SHOWNORMAL
-    proc = subprocess.Popen(
-        ["notepad.exe"],
+    subprocess.Popen(
+        ["notepad.exe", str(scratch_path)],
         startupinfo=si,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
     )
+
+    expected_title = scratch_path.name.lower()
     deadline = time.monotonic() + 10.0
     found_hwnd = 0
-    found_pid = proc.pid
     while time.monotonic() < deadline:
+
         def _cb(hwnd: int, _extra: Any) -> bool:
-            nonlocal found_hwnd, found_pid
-            if not win32gui.IsWindowVisible(hwnd):
-                return True
-            title = (win32gui.GetWindowText(hwnd) or "").strip()
-            if "notepad" in title.lower():
-                _, wpid = win32process.GetWindowThreadProcessId(hwnd)
-                found_hwnd = hwnd
-                found_pid = wpid
-                return False
+            nonlocal found_hwnd
+            if win32gui.IsWindowVisible(hwnd):
+                title = (win32gui.GetWindowText(hwnd) or "").strip().lower()
+                if expected_title in title:
+                    found_hwnd = hwnd
+                    return False
             return True
+
         try:
             win32gui.EnumWindows(_cb, None)
         except Exception:
             pass
         if found_hwnd:
-            time.sleep(0.4)
-            return found_pid, found_hwnd
+            time.sleep(0.25)
+            return found_hwnd, scratch_path, original_text
         time.sleep(0.15)
-    raise RuntimeError("Timed out waiting for Notepad window for benchmark.")
+
+    scratch_path.unlink(missing_ok=True)
+    raise RuntimeError(f"Timed out waiting for benchmark Notepad file {scratch_path.name!r}.")
 
 
-def _kill_pid(pid: int) -> None:
+async def _cleanup_bench_notepad(
+    hwnd: int,
+    scratch_path: Path,
+    original_text: str,
+    focus_window: Any,
+    type_text: Any,
+    press_hotkey: Any,
+) -> None:
+    """Restore/save/close only the dedicated benchmark tab, preserving other tabs."""
     try:
-        subprocess.run(
-            ["taskkill", "/F", "/PID", str(pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
+        await focus_window(hwnd=hwnd)
+        await type_text(
+            original_text,
+            press_enter=False,
+            clear_first=True,
+            use_clipboard=True,
         )
-    except Exception:
-        pass
+        await press_hotkey(["ctrl", "s"])
+        await press_hotkey(["ctrl", "w"])
+    finally:
+        scratch_path.unlink(missing_ok=True)
 
 
 async def run_before() -> dict[str, Any]:
@@ -102,7 +128,7 @@ async def run_before() -> dict[str, Any]:
     proc.cpu_percent(interval=None)
     rss_start_mb = round(proc.memory_info().rss / (1024 * 1024), 2)
 
-    pid, hwnd = _launch_clean_notepad()
+    hwnd, scratch_path, original_text = _launch_clean_notepad()
     try:
         await gui_focus_window(hwnd=hwnd)
         time.sleep(0.2)
@@ -119,7 +145,9 @@ async def run_before() -> dict[str, Any]:
         doc_name = "Text editor"
         for _ in range(6):
             t0 = time.perf_counter()
-            tree = await gui_get_ui_tree(hwnd=hwnd, max_depth=5, max_elements=100, interactive_only=True)
+            tree = await gui_get_ui_tree(
+                hwnd=hwnd, max_depth=5, max_elements=100, interactive_only=True
+            )
             uia_ms.append((time.perf_counter() - t0) * 1000)
             for e in tree["elements"]:
                 if e["control_type"] in ("Document", "Edit") and e["name"]:
@@ -137,7 +165,9 @@ async def run_before() -> dict[str, Any]:
         kbd_ms: list[float] = []
         for i in range(5):
             t0 = time.perf_counter()
-            await gui_type_text(f"bench-{i}", press_enter=False, clear_first=True, use_clipboard=True)
+            await gui_type_text(
+                f"bench-{i}", press_enter=False, clear_first=True, use_clipboard=True
+            )
             kbd_ms.append((time.perf_counter() - t0) * 1000)
 
         # 5. Screenshot capture (PIL ImageGrab)
@@ -156,7 +186,9 @@ async def run_before() -> dict[str, Any]:
             await gui_focus_window(hwnd=hwnd)
             await gui_get_ui_tree(hwnd=hwnd, max_depth=5, max_elements=100, interactive_only=True)
             await gui_click(window_title="Notepad", element_name=doc_name)
-            await gui_type_text("sequence-before", press_enter=False, clear_first=True, use_clipboard=True)
+            await gui_type_text(
+                "sequence-before", press_enter=False, clear_first=True, use_clipboard=True
+            )
             await gui_press_hotkey(["ctrl", "a"])
             await gui_press_hotkey(["backspace"])
             await gui_take_screenshot(scale=0.65, quality=70, include_base64=False)
@@ -182,9 +214,14 @@ async def run_before() -> dict[str, Any]:
             "process_cpu_pct": cpu_pct,
         }
     finally:
-        await gui_press_hotkey(["ctrl", "a"])
-        await gui_press_hotkey(["backspace"])
-        _kill_pid(pid)
+        await _cleanup_bench_notepad(
+            hwnd,
+            scratch_path,
+            original_text,
+            gui_focus_window,
+            gui_type_text,
+            gui_press_hotkey,
+        )
 
 
 async def run_after() -> dict[str, Any]:
@@ -197,7 +234,7 @@ async def run_after() -> dict[str, Any]:
     proc.cpu_percent(interval=None)
     rss_start_mb = round(proc.memory_info().rss / (1024 * 1024), 2)
 
-    pid, hwnd = _launch_clean_notepad()
+    hwnd, scratch_path, original_text = _launch_clean_notepad()
     try:
         await worker.focus_window(hwnd=hwnd)
         time.sleep(0.2)
@@ -216,7 +253,9 @@ async def run_after() -> dict[str, Any]:
         for _ in range(6):
             worker.invalidate_cache()
             t0 = time.perf_counter()
-            tree = await worker.get_ui_tree(hwnd=hwnd, max_depth=5, max_elements=100, interactive_only=True)
+            tree = await worker.get_ui_tree(
+                hwnd=hwnd, max_depth=5, max_elements=100, interactive_only=True
+            )
             uia_fresh_ms.append((time.perf_counter() - t0) * 1000)
             for e in tree["elements"]:
                 if e["control_type"] in ("Document", "Edit"):
@@ -228,7 +267,9 @@ async def run_after() -> dict[str, Any]:
         uia_cached_ms: list[float] = []
         for _ in range(10):
             t0 = time.perf_counter()
-            await worker.get_ui_tree(hwnd=hwnd, max_depth=5, max_elements=100, interactive_only=True)
+            await worker.get_ui_tree(
+                hwnd=hwnd, max_depth=5, max_elements=100, interactive_only=True
+            )
             uia_cached_ms.append((time.perf_counter() - t0) * 1000)
 
         # 3a. Element click via cached ref (zero re-scan!)
@@ -250,7 +291,9 @@ async def run_after() -> dict[str, Any]:
         kbd_ms: list[float] = []
         for i in range(5):
             t0 = time.perf_counter()
-            await worker.type_text(f"bench-{i}", press_enter=False, clear_first=True, use_clipboard=True)
+            await worker.type_text(
+                f"bench-{i}", press_enter=False, clear_first=True, use_clipboard=True
+            )
             kbd_ms.append((time.perf_counter() - t0) * 1000)
 
         # 5. Fast screenshot capture (mss)
@@ -279,7 +322,12 @@ async def run_after() -> dict[str, Any]:
             {"action": "focus_window", "hwnd": hwnd},
             {"action": "ui_tree", "hwnd": hwnd, "max_depth": 5, "max_elements": 100},
             {"action": "click", "window_title": "Notepad", "element_name": doc_name},
-            {"action": "type", "text": "sequence-after", "clear_first": True, "use_clipboard": True},
+            {
+                "action": "type",
+                "text": "sequence-after",
+                "clear_first": True,
+                "use_clipboard": True,
+            },
             {"action": "hotkey", "keys": ["ctrl", "a"]},
             {"action": "hotkey", "keys": ["backspace"]},
             {"action": "screenshot", "scale": 0.65, "quality": 70, "include_base64": False},
@@ -306,7 +354,11 @@ async def run_after() -> dict[str, Any]:
             "element_click_by_ref_cached": _stats(click_ref_ms),
             "element_click_by_name_targeted": _stats(click_name_ms),
             "keyboard_type_clear": _stats(kbd_ms),
-            "screenshot_capture_mss": {**ss_stats, "bytes": ss_bytes, "max_single_thread_fps": est_fps},
+            "screenshot_capture_mss": {
+                **ss_stats,
+                "bytes": ss_bytes,
+                "max_single_thread_fps": est_fps,
+            },
             "continuous_mjpeg_burst_30f": {
                 "frames": stream_frames,
                 "dropped_frames": 30 - stream_frames,
@@ -321,10 +373,17 @@ async def run_after() -> dict[str, Any]:
             "process_cpu_pct": cpu_pct,
         }
     finally:
-        await worker.press_hotkey(["ctrl", "a"])
-        await worker.press_hotkey(["backspace"])
-        _kill_pid(pid)
-        shutdown_desktop_worker()
+        try:
+            await _cleanup_bench_notepad(
+                hwnd,
+                scratch_path,
+                original_text,
+                worker.focus_window,
+                worker.type_text,
+                worker.press_hotkey,
+            )
+        finally:
+            shutdown_desktop_worker()
 
 
 def main() -> None:

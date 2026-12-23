@@ -59,7 +59,9 @@ def test_read_write_list_and_info_roundtrip(monkeypatch, tmp_path):
     assert info["size"] == len(b"hello windows\n")
 
     listing = asyncio.run(
-        list_local_directory(str(tmp_path / "sub"), include_hidden=True, limit=50, settings=settings)
+        list_local_directory(
+            str(tmp_path / "sub"), include_hidden=True, limit=50, settings=settings
+        )
     )
     assert [e["name"] for e in listing["entries"]] == ["hello.txt"]
 
