@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import sys
+import time
 
 import pytest
 
@@ -10,6 +11,7 @@ from windows_mcp.config import Settings
 from windows_mcp.local_win import (
     _WARM_POOL,
     _reconcile_process_exit,
+    _wait_for_process_exit,
     build_shell_argv,
     encode_powershell_command,
     execute_windows_command,
@@ -110,10 +112,17 @@ def test_get_pc_info_returns_expected_fields(monkeypatch, tmp_path):
     assert info["disk"]["total_gb"] > 0
 
 class _FakePopen:
-    def __init__(self, returncode):
+    def __init__(self, returncode, *, exit_after_polls=None):
         self._returncode = returncode
+        self._exit_after_polls = exit_after_polls
+        self.calls = 0
 
     def poll(self):
+        self.calls += 1
+        if self._returncode is not None:
+            return self._returncode
+        if self._exit_after_polls is not None and self.calls >= self._exit_after_polls:
+            self._returncode = 0
         return self._returncode
 
 
@@ -206,3 +215,55 @@ def test_execute_windows_command_warm_powershell_returns_exit_code(
     assert result["timed_out"] is False
     assert result["exit_code"] == 0
     assert "WINMCP_WARM_EXECUTION_OK" in result["stdout"]
+
+class _FakeWaitProcess(_FakeProcess):
+    def __init__(self, exit_after_polls):
+        self._wait_future = asyncio.get_running_loop().create_future()
+        self._transport = _FakeWaitTransport(
+            _FakePopen(None, exit_after_polls=exit_after_polls), self
+        )
+
+    async def wait(self):
+        return await self._wait_future
+
+
+class _FakeWaitTransport(_FakeTransport):
+    def __init__(self, popen, process):
+        super().__init__(popen)
+        self.process = process
+
+    def _process_exited(self, returncode):
+        self.returncode = returncode
+        if not self.process._wait_future.done():
+            self.process._wait_future.set_result(returncode)
+
+
+def test_wait_for_process_exit_polls_native_handle_promptly(monkeypatch):
+    monkeypatch.setattr("windows_mcp.local_win.sys.platform", "win32")
+
+    async def run():
+        process = _FakeWaitProcess(exit_after_polls=3)
+        started = time.monotonic()
+        code = await _wait_for_process_exit(process, timeout_seconds=5)
+        return code, time.monotonic() - started, process._transport.popen.calls
+
+    code, elapsed, polls = asyncio.run(run())
+    assert code == 0
+    assert elapsed < 0.20
+    assert polls >= 3
+
+
+def test_wait_for_process_exit_preserves_real_timeout(monkeypatch):
+    monkeypatch.setattr("windows_mcp.local_win.sys.platform", "win32")
+
+    async def run():
+        process = _FakeWaitProcess(exit_after_polls=None)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            await _wait_for_process_exit(process, timeout_seconds=0.06)
+        return time.monotonic() - started, process.returncode
+
+    elapsed, returncode = asyncio.run(run())
+    assert 0.05 <= elapsed < 0.30
+    assert returncode is None
+
