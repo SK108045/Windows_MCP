@@ -29,6 +29,7 @@ MAX_BATCH_FILES = 50
 MAX_BATCH_TOTAL_BYTES = 20 * 1024 * 1024
 FILE_ATTRIBUTE_HIDDEN = 0x2
 _WARM_READY_MARKER = b"__WINMCP_WARM_READY__"
+_WARM_POOL_SIZE = 2
 _SUBPROCESS_KWARGS: dict[str, Any] = (
     {"creationflags": subprocess.CREATE_NO_WINDOW}
     if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW")
@@ -214,16 +215,18 @@ async def _terminate_and_close(process: asyncio.subprocess.Process) -> None:
 
 
 class _WarmPowerShellPool:
-    """Maintains one pre-booted standby PowerShell process per shell flavor.
+    """Maintains up to ``max_size`` pre-booted standby PowerShell processes per flavor.
 
     Each command still runs in a dedicated one-shot process (full isolation,
     clean stdout/stderr EOF, exact exit code, safe tree-kill on timeout), while
-    shifting the ~500 ms CLR/.NET PowerShell startup off the request path.
+    shifting the ~500 ms CLR/.NET PowerShell startup off the request path even
+    for back-to-back commands.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, max_size: int = _WARM_POOL_SIZE) -> None:
+        self._max_size = max(1, max_size)
         self._standby: dict[
-            str, tuple[asyncio.AbstractEventLoop, asyncio.subprocess.Process, str]
+            str, list[tuple[asyncio.AbstractEventLoop, asyncio.subprocess.Process, str]]
         ] = {}
         self._refilling: dict[str, asyncio.Task[None]] = {}
 
@@ -278,49 +281,68 @@ class _WarmPowerShellPool:
             logger.debug("Could not pre-warm %s standby shell.", chosen, exc_info=True)
             return None
 
-    async def _refill(self, chosen: str, exe: str) -> None:
-        loop = asyncio.get_running_loop()
-        proc = await self._boot_standby(chosen, exe)
-        if proc is None:
-            return
-        existing = self._standby.get(chosen)
-        if existing is not None and existing[0] is loop and existing[1].returncode is None:
-            await _terminate_and_close(proc)
-            return
-        self._standby[chosen] = (loop, proc, exe)
+    def _live_count(self, chosen: str, loop: asyncio.AbstractEventLoop) -> int:
+        bucket = self._standby.get(chosen)
+        if not bucket:
+            return 0
+        kept: list[tuple[asyncio.AbstractEventLoop, asyncio.subprocess.Process, str]] = []
+        for entry in bucket:
+            if entry[0] is loop and entry[1].returncode is None:
+                kept.append(entry)
+            elif entry[1].returncode is None:
+                try:
+                    entry[1].kill()
+                except ProcessLookupError:
+                    pass
+        self._standby[chosen] = kept
+        return len(kept)
 
-    def schedule_refill(self, chosen: str, exe: str) -> None:
+    async def _refill(self, chosen: str, exe: str, target_size: int) -> None:
+        loop = asyncio.get_running_loop()
+        while self._live_count(chosen, loop) < target_size:
+            proc = await self._boot_standby(chosen, exe)
+            if proc is None:
+                return
+            if self._live_count(chosen, loop) >= target_size:
+                await _terminate_and_close(proc)
+                return
+            self._standby.setdefault(chosen, []).append((loop, proc, exe))
+
+    def schedule_refill(
+        self, chosen: str, exe: str, *, target_size: int | None = None
+    ) -> None:
         if sys.platform != "win32" or chosen not in ("powershell", "pwsh"):
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        existing = self._standby.get(chosen)
-        if existing is not None and existing[0] is loop and existing[1].returncode is None:
+        goal = self._max_size if target_size is None else max(1, min(target_size, self._max_size))
+        if self._live_count(chosen, loop) >= goal:
             return
         task = self._refilling.get(chosen)
         if task is not None and not task.done():
             return
-        self._refilling[chosen] = loop.create_task(self._refill(chosen, exe))
+        self._refilling[chosen] = loop.create_task(self._refill(chosen, exe, goal))
 
     def acquire(self, chosen: str, exe: str) -> asyncio.subprocess.Process | None:
         if sys.platform != "win32" or chosen not in ("powershell", "pwsh"):
             return None
         loop = asyncio.get_running_loop()
-        entry = self._standby.pop(chosen, None)
+        bucket = self._standby.get(chosen)
+        chosen_proc: asyncio.subprocess.Process | None = None
+        while bucket:
+            entry_loop, proc, entry_exe = bucket.pop(0)
+            if entry_loop is loop and entry_exe == exe and proc.returncode is None:
+                chosen_proc = proc
+                break
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
         self.schedule_refill(chosen, exe)
-        if entry is None:
-            return None
-        entry_loop, proc, entry_exe = entry
-        if entry_loop is loop and entry_exe == exe and proc.returncode is None:
-            return proc
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        return None
+        return chosen_proc
 
     async def shutdown(self) -> None:
         tasks = list(self._refilling.values())
@@ -331,7 +353,9 @@ class _WarmPowerShellPool:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-        entries = list(self._standby.values())
+        entries: list[tuple[asyncio.AbstractEventLoop, asyncio.subprocess.Process, str]] = []
+        for bucket in self._standby.values():
+            entries.extend(bucket)
         self._standby.clear()
         for _, proc, _ in entries:
             await _terminate_and_close(proc)
@@ -341,10 +365,10 @@ _WARM_POOL = _WarmPowerShellPool()
 
 
 def prewarm_default_shell(settings: Settings) -> None:
-    """Kick off background warmup for the default PowerShell flavor."""
+    """Kick off background warmup for one standby process of the default PowerShell flavor."""
     if sys.platform == "win32" and settings.default_shell in ("powershell", "pwsh"):
         exe = _resolve_shell_executable(settings.default_shell)
-        _WARM_POOL.schedule_refill(settings.default_shell, exe)
+        _WARM_POOL.schedule_refill(settings.default_shell, exe, target_size=1)
 
 
 async def shutdown_warm_shells() -> None:
