@@ -33,7 +33,7 @@ import threading
 import time
 import warnings
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -298,6 +298,8 @@ UIA_INVOKE_PATTERN = 10000
 UIA_VALUE_PATTERN = 10002
 
 UI_CACHE_TTL_SECONDS = 8.0
+# Refs must outlive a model turn. Past the short TTL the window must be unchanged.
+UI_REF_TTL_SECONDS = 90.0
 MAX_SEQUENCE_STEPS = 40
 
 
@@ -386,7 +388,7 @@ class SequenceStep(BaseModel):
     interactive_only: bool = True
     scale: float = Field(default=0.65, ge=0.2, le=1.0)
     quality: int = Field(default=70, ge=25, le=95)
-    include_base64: bool = False
+    include_base64: bool = True
     include_screenshot: bool = False
     region: str = ""
     # Reliability / conditionals
@@ -411,7 +413,13 @@ def validate_sequence_steps(raw_steps: list[dict[str, Any]]) -> list[SequenceSte
         try:
             validated.append(SequenceStep.model_validate(item))
         except ValidationError as exc:
-            raise ValueError(f"steps[{idx}] invalid: {exc.errors()[0]['msg']}") from exc
+            error = exc.errors()[0]
+            field = ".".join(str(part) for part in error["loc"])
+            hint = ""
+            if error["type"] == "extra_forbidden":
+                hint = f" Valid fields: {', '.join(sorted(SequenceStep.model_fields))}."
+            message = f"steps[{idx}] invalid field {field!r}: {error['msg']}.{hint}"
+            raise ValueError(message) from exc
     return validated
 
 
@@ -453,8 +461,14 @@ class CachedElement:
 class WindowElementCache:
     """Short-TTL metadata cache keyed by hwnd, invalidated on title/rect/TTL change."""
 
-    def __init__(self, ttl_seconds: float = UI_CACHE_TTL_SECONDS) -> None:
+    def __init__(
+        self,
+        ttl_seconds: float = UI_CACHE_TTL_SECONDS,
+        ref_ttl_seconds: float | None = None,
+    ) -> None:
         self.ttl_seconds = ttl_seconds
+        self.ref_ttl_seconds = ttl_seconds if ref_ttl_seconds is None else ref_ttl_seconds
+        self._full = True
         self._lock = threading.Lock()
         self._hwnd: int = 0
         self._title: str = ""
@@ -471,8 +485,11 @@ class WindowElementCache:
         rect: tuple[int, int, int, int],
         window_meta: dict[str, Any],
         elements: list[CachedElement],
+        full: bool = True,
     ) -> None:
+        """full=False keeps refs usable but never serves the list as a UI tree."""
         with self._lock:
+            self._full = full
             self._hwnd = hwnd
             self._title = title
             self._rect = rect
@@ -500,7 +517,7 @@ class WindowElementCache:
         self, hwnd: int, title: str, rect: tuple[int, int, int, int]
     ) -> tuple[dict[str, Any], list[CachedElement]] | None:
         with self._lock:
-            if not self._hwnd or self._hwnd != hwnd:
+            if not self._hwnd or self._hwnd != hwnd or not self._full:
                 return None
             if (time.monotonic() - self._created_at) > self.ttl_seconds:
                 return None
@@ -510,7 +527,7 @@ class WindowElementCache:
 
     def get_by_ref(self, ref: str, *, expected_hwnd: int = 0) -> tuple[int, CachedElement] | None:
         with self._lock:
-            if not self._hwnd or (time.monotonic() - self._created_at) > self.ttl_seconds:
+            if not self._hwnd or (time.monotonic() - self._created_at) > self.ref_ttl_seconds:
                 return None
             if expected_hwnd and self._hwnd != expected_hwnd:
                 return None
@@ -518,6 +535,13 @@ class WindowElementCache:
             if el is None:
                 return None
             return self._hwnd, el
+
+    def ref_still_safe(self, title: str, rect: tuple[int, int, int, int]) -> bool:
+        """Fresh refs are trusted; older ones need the same window title and position."""
+        with self._lock:
+            if (time.monotonic() - self._created_at) <= self.ttl_seconds:
+                return True
+            return self._title == title and self._rect == rect
 
     def find_by_name(
         self,
@@ -774,8 +798,9 @@ class DesktopWorker:
         ] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
-        self._cache = WindowElementCache()
+        self._cache = WindowElementCache(ref_ttl_seconds=UI_REF_TTL_SECONDS)
         self._hud = _AutomationHUD()
+        self._ref_base = 0  # refs are never reused, so a stale ref cannot hit a new element
         self._cancel_event = threading.Event()
         self._sequence_running = False
         self._sequence_lock = threading.Lock()
@@ -1196,6 +1221,7 @@ class DesktopWorker:
             except Exception:
                 pass
         elements: list[CachedElement] = []
+        ref_base = self._ref_base
         visited = 0
         max_visited = 1800
         timed_out = False
@@ -1242,7 +1268,7 @@ class DesktopWorker:
                     child = children.GetElement(i)
                 except Exception:
                     continue
-                ce = self._extract_cached_element(child, len(elements), depth + 1)
+                ce = self._extract_cached_element(child, ref_base + len(elements), depth + 1)
                 if ce is None:
                     continue
                 include = (
@@ -1264,6 +1290,7 @@ class DesktopWorker:
                     except Exception:
                         frontier.append((child, depth + 1))
 
+        self._ref_base = ref_base + len(elements)
         self._cache.store(target, win_meta["title"], rect_tuple, win_meta, elements)
         sw, sh = _get_screen_size()
         return {
@@ -1284,6 +1311,7 @@ class DesktopWorker:
         element_name: str,
         control_type: str = "",
         exact_match: bool = False,
+        use_cache: bool = True,
     ) -> tuple[CachedElement, Any | None]:
         """Targeted lookup: cache first (<1ms), then raw UIA FindFirst/FindAll."""
         fg = win32gui.GetForegroundWindow()
@@ -1291,9 +1319,11 @@ class DesktopWorker:
         r_dict = win_meta["rect"]
         rect_tuple = (r_dict["left"], r_dict["top"], r_dict["right"], r_dict["bottom"])
 
-        cached = self._cache.find_by_name(
-            hwnd, win_meta["title"], rect_tuple, element_name, control_type, exact_match
-        )
+        cached = None
+        if use_cache:
+            cached = self._cache.find_by_name(
+                hwnd, win_meta["title"], rect_tuple, element_name, control_type, exact_match
+            )
         if cached is not None:
             return cached, None
 
@@ -1319,7 +1349,7 @@ class DesktopWorker:
             if found:
                 ce = self._extract_cached_element(found, 0, 1)
                 if ce is not None:
-                    return ce, found
+                    return replace(ce, ref="-"), found
 
         if exact_match:
             raise ValueError(
@@ -1343,7 +1373,7 @@ class DesktopWorker:
                 if ce is None:
                     continue
                 if needle_l in ce.name.lower() or needle_l in ce.automation_id.lower():
-                    return ce, el
+                    return replace(ce, ref="-"), el
 
         raise ValueError(
             f"Element {element_name!r} ({control_type!r}) not found in {win_meta['title']!r}"
@@ -1467,7 +1497,7 @@ class DesktopWorker:
         img.save(buf, format="JPEG", quality=q)
         raw = buf.getvalue()
 
-        while include_base64 and len(raw) > 42000 and q > 35:
+        while include_base64 and len(raw) > 120_000 and q > 35:
             q = max(35, q - 15)
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=q)
@@ -1545,6 +1575,13 @@ class DesktopWorker:
             cached_hwnd, ce = hit
             if win32gui.IsWindow(cached_hwnd) and win32gui.GetForegroundWindow() != cached_hwnd:
                 self._focus_window(hwnd=cached_hwnd)
+            meta = _window_info(cached_hwnd, win32gui.GetForegroundWindow())
+            rc = meta["rect"]
+            rect = (rc["left"], rc["top"], rc["right"], rc["bottom"])
+            if not self._cache.ref_still_safe(meta["title"], rect):
+                raise ValueError(
+                    f"Window changed since ref {ref!r} was listed; take a new win_snapshot."
+                )
             matched = ce.to_dict()
             target_x, target_y = ce.center_x, ce.center_y
             method = "cached_ref"
@@ -1663,7 +1700,7 @@ class DesktopWorker:
             pyperclip.copy(text)
             time.sleep(0.015)
             self._press_hotkey(["ctrl", "v"])
-            time.sleep(0.025)
+            time.sleep(0.15)
             if prev_clip is not None:
                 try:
                     pyperclip.copy(prev_clip)
@@ -1706,6 +1743,7 @@ class DesktopWorker:
             self._record_auto_input((int(x), int(y)))
             time.sleep(0.01)
         cx, cy = _get_cursor_pos()
+        self._cache.invalidate()
         self._mouse_event(
             MOUSEEVENTF_HWHEEL if horizontal else MOUSEEVENTF_WHEEL, mouse_data=int(clicks) * 120
         )
@@ -1746,6 +1784,7 @@ class DesktopWorker:
             self._record_auto_input((nx, ny))
             time.sleep(max(0.005, float(duration) / steps))
         self._mouse_event(up_flag)
+        self._cache.invalidate()
         _audit(
             settings,
             "win_drag",
@@ -1929,9 +1968,12 @@ class DesktopWorker:
         while time.monotonic() < deadline:
             try:
                 target = self._resolve_hwnd(title_contains=window_title, hwnd=hwnd)
-                self._cache.invalidate()
                 ce, _ = self._find_target_element(
-                    target, element_name, control_type=control_type, exact_match=exact_match
+                    target,
+                    element_name,
+                    control_type=control_type,
+                    exact_match=exact_match,
+                    use_cache=False,
                 )
                 return {"found": True, "element": ce.to_dict()}
             except Exception:
@@ -1967,6 +2009,47 @@ class DesktopWorker:
             "diff_bits": 0,
             "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
         }
+
+    def _screen_hash(self) -> int | None:
+        try:
+            img, *_ = self._grab_pil_image()
+            return _dhash_64(img)
+        except Exception:
+            return None
+
+    def _wait_until_stable(
+        self,
+        before: int | None = None,
+        *,
+        quiet_seconds: float = 0.4,
+        change_grace_seconds: float = 1.5,
+        timeout_seconds: float = 3.0,
+    ) -> None:
+        """Return once the screen stops changing.
+
+        With `before`, first allow up to change_grace_seconds for the screen to differ
+        from it. Never raises and never waits past timeout_seconds.
+        """
+        start = time.monotonic()
+        last = self._screen_hash()
+        if last is None:
+            return
+        changed = before is None or _hamming_distance(before, last) >= 2
+        stable_since = start
+        while (now := time.monotonic()) - start < timeout_seconds:
+            may_finish = changed or now - start >= change_grace_seconds
+            if may_finish and now - stable_since >= quiet_seconds:
+                return
+            time.sleep(0.1)
+            current = self._screen_hash()
+            if current is None:
+                return
+            if _hamming_distance(last, current) >= 2:
+                stable_since = time.monotonic()
+                changed = True
+            elif before is not None and _hamming_distance(before, current) >= 2:
+                changed = True
+            last = current
 
     def _snapshot(
         self,
@@ -2037,6 +2120,8 @@ class DesktopWorker:
         )
         texts: list[str] = []
         links: list[dict[str, Any]] = []
+        link_elements: list[CachedElement] = []
+        ref_base = self._ref_base
         seen_text: set[str] = set()
         total_chars = 0
         if arr:
@@ -2050,7 +2135,7 @@ class DesktopWorker:
                     break
                 try:
                     el = arr.GetElement(i)
-                    ce = self._extract_cached_element(el, len(links), 1)
+                    ce = self._extract_cached_element(el, ref_base + len(links), 1)
                     if ce is None or not ce.name:
                         continue
                     if ce.control_type in {"Text", "Heading", "Document"}:
@@ -2062,6 +2147,7 @@ class DesktopWorker:
                         ce.control_type in {"Hyperlink", "Button", "TabItem", "Edit"}
                         and len(links) < 80
                     ):
+                        link_elements.append(ce)
                         links.append(
                             {
                                 "ref": ce.ref,
@@ -2073,6 +2159,16 @@ class DesktopWorker:
                         )
                 except Exception:
                     continue
+        rc = win_meta["rect"]
+        self._ref_base = ref_base + len(link_elements)
+        self._cache.store(
+            target,
+            win_meta["title"],
+            (rc["left"], rc["top"], rc["right"], rc["bottom"]),
+            win_meta,
+            link_elements,
+            full=False,
+        )
         return {
             "window": win_meta,
             "doc_found": bool(doc),
@@ -2128,7 +2224,9 @@ class DesktopWorker:
                 raise ValueError("goto requires url.")
             self._press_hotkey(["ctrl", "l"])
             time.sleep(0.05)
+            before = self._screen_hash()
             self._type_text(url.strip(), press_enter=True, clear_first=False, use_clipboard=True)
+            self._wait_until_stable(before)
             self._cache.invalidate()
             return {"ok": True, "action": act, "url": url.strip()}
         if act == "new_tab":
@@ -2152,15 +2250,21 @@ class DesktopWorker:
             self._cache.invalidate()
             return {"ok": True, "action": act, "tab_index": tab_index, "direction": direction}
         if act == "back":
+            before = self._screen_hash()
             self._press_hotkey(["alt", "left"])
+            self._wait_until_stable(before)
             self._cache.invalidate()
             return {"ok": True, "action": act}
         if act == "forward":
+            before = self._screen_hash()
             self._press_hotkey(["alt", "right"])
+            self._wait_until_stable(before)
             self._cache.invalidate()
             return {"ok": True, "action": act}
         if act == "reload":
+            before = self._screen_hash()
             self._press_hotkey(["ctrl", "r"])
+            self._wait_until_stable(before)
             self._cache.invalidate()
             return {"ok": True, "action": act}
         if act == "find":
@@ -2379,6 +2483,7 @@ class DesktopWorker:
                 step.element_name,
                 control_type=step.control_type,
                 exact_match=step.exact_match,
+                use_cache=False,
             )
             return {"verified": True, "element": ce.to_dict()}
         raise ValueError(f"Unsupported action: {act!r}")
@@ -2516,7 +2621,14 @@ class DesktopWorker:
 
             final_snap = None
             final_shot = None
-            if final_snapshot and not cancelled:
+            # Let the last action finish drawing, so the model does not look too early.
+            if (final_snapshot or final_screenshot) and not (cancelled or interrupted_by_user):
+                self._wait_until_stable(
+                    quiet_seconds=0.3,
+                    timeout_seconds=max(0.0, min(2.5, deadline - time.monotonic())),
+                )
+            read_page = any(s.browser_cmd == "read_page_text" for s in steps)
+            if final_snapshot and not cancelled and not (read_page and ok):
                 try:
                     final_snap = self._snapshot(
                         include_screenshot=final_screenshot, settings=settings
