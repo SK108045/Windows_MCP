@@ -203,6 +203,40 @@ def _reconcile_process_exit(process: asyncio.subprocess.Process) -> bool:
     return process.returncode is not None
 
 
+async def _wait_for_process_exit(
+    process: asyncio.subprocess.Process, timeout_seconds: float
+) -> int | None:
+    """Wait for exit, polling the native Windows handle without blocking the loop.
+
+    The Proactor subprocess callback can be delayed in long-lived server loops.
+    Polling Popen.poll() every 25 ms detects an already-finished process promptly,
+    while the normal asyncio wait remains the primary completion signal. Non-Windows
+    platforms retain the original asyncio wait behavior.
+    """
+    if sys.platform != "win32":
+        return await asyncio.wait_for(process.wait(), timeout=timeout_seconds)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    wait_task = asyncio.create_task(process.wait())
+    try:
+        while not wait_task.done():
+            if _reconcile_process_exit(process):
+                break
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError
+            await asyncio.wait(
+                {wait_task},
+                timeout=min(0.025, remaining),
+            )
+        return await wait_task
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+            await asyncio.gather(wait_task, return_exceptions=True)
+
+
 async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
     """Terminate the shell and all descendant processes (critical on Windows)."""
     if process.returncode is not None:
@@ -555,7 +589,7 @@ async def execute_windows_command(
     timed_out = False
 
     try:
-        await asyncio.wait_for(process.wait(), timeout=timeout_seconds)
+        await _wait_for_process_exit(process, timeout_seconds)
     except TimeoutError:
         # Windows can occasionally miss the Proactor exit notification even
         # when the native process handle is already signaled. Recover that
@@ -564,7 +598,7 @@ async def execute_windows_command(
             timed_out = True
             await _kill_process_tree(process)
             try:
-                await asyncio.wait_for(process.wait(), timeout=5)
+                await _wait_for_process_exit(process, 5)
             except TimeoutError:
                 _reconcile_process_exit(process)
     except asyncio.CancelledError:
