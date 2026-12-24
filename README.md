@@ -1,6 +1,6 @@
 # Windows Terminal MCP (`windows-terminal-mcp`)
 
-An OAuth 2.1-protected Model Context Protocol (MCP) server that gives **Gemini Enterprise** (and other remote MCP clients) authenticated access to your **local Windows PC terminal (PowerShell, PowerShell 7 `pwsh`, and `cmd.exe`) and filesystem**.
+An OAuth 2.1-protected Model Context Protocol (MCP) server that gives **ChatGPT, Gemini Enterprise, and other remote MCP clients** authenticated access to your **local Windows PC terminal, filesystem, desktop, and browser**.
 
 Built on the exact same battle-tested OAuth 2.1 + stateless Streamable HTTP architecture as `Linux_MCP`, adapted natively for Windows (no OpenSSH Server or SFTP required on your PC).
 
@@ -25,7 +25,7 @@ Built on the exact same battle-tested OAuth 2.1 + stateless Streamable HTTP arch
 If an AI coding agent is setting this up on your Windows PC, execute these steps in order:
 
 ### 1. Prerequisites
-- **Windows 10 / 11** with **Python 3.11+** (`python --version`)
+- **Windows 10 / 11** with **Python 3.11+** (`python --version`) and **Node.js 20+** (`node --version`) for Playwright browser automation.
 - A public HTTPS hostname pointing to this server (e.g. `https://win-mcp.pawatax.co.ke`) via **either**:
   - **Option A (Reverse SSH Tunnel via your existing VPS + Nginx)** — zero new cloud services
   - **Option B (Cloudflare Tunnel `cloudflared`)** — automatic HTTPS, no VPS needed
@@ -39,7 +39,7 @@ What this does:
 1. Verifies Python 3.11+ and creates `.venv`.
 2. Installs `windows-terminal-mcp` and dev dependencies (`pytest`, `ruff`).
 3. Copies `.env.example` to `.env`, sets `MCP_PUBLIC_URL` / `MCP_ALLOWED_HOSTS` / `MCP_PORT`, and generates a random 32-byte `OAUTH_OWNER_PASSWORD`.
-4. Runs `pytest` to verify OAuth, config, and filesystem tools pass locally.
+4. Verifies Node.js 20+ and warms the pinned `@playwright/mcp@0.0.88` npm package.\n5. Runs `pytest` to verify OAuth, config, filesystem, process lifecycle, and Playwright bridge policy tests.
 
 > **Optional Sandboxing:** Edit `.env` and set `ALLOWED_ROOTS=C:\Users\<You>\Projects;D:\Code` to restrict file tools and `working_directory` to specific folders. Leave `ALLOWED_ROOTS=` empty for full access under your Windows user account.
 
@@ -199,3 +199,74 @@ Run locally via `python scripts/benchmark_gui.py --mode after`:
 - **New tools not showing in Gemini Enterprise:** Open your Windows MCP connector settings in Gemini Enterprise and refresh/enable the newly exposed `win_*` tools.
 - **Hidden Background Mode:** Scheduled Tasks launch windowless via `.venv\Scripts\pythonw.exe scripts\run-hidden.pyw server` (and `ngrok`). Logs live in `%LOCALAPPDATA%\windows-mcp\logs\`.
 - **Emergency Stop:** Slam your mouse to the top-left corner `(0, 0)` or move your mouse/press a key during any `win_run_sequence` run to immediately halt automation.
+
+
+## Browser-Native Automation with Microsoft Playwright MCP (`v0.4.0`)
+
+Windows MCP now includes the official Microsoft Playwright MCP browser engine behind the same authenticated Windows MCP server. Remote clients continue connecting to the existing `/mcp` endpoint; the existing ngrok tunnel still forwards only to `127.0.0.1:5002`. There is no separate public Playwright port and no second authentication system.
+
+### Why use the browser tools?
+
+Use `browser_*` tools for websites and `win_*` tools for desktop-wide control:
+
+- Browser navigation is performed through Playwright's browser-native page and locator APIs rather than Windows keyboard focus, screen coordinates, or repeated screenshots.
+- `browser_snapshot` reads the page accessibility tree; `browser_find` searches the snapshot when only a small section is needed.
+- `browser_click`, `browser_type`, `browser_fill_form`, `browser_select_option`, and `browser_wait_for` operate on page elements and wait for actionable controls.
+- `browser_tabs` manages tabs without keyboard shortcuts.
+- `browser_workflow` runs up to 20 browser actions sequentially inside one remote MCP tool call, reducing network round trips and model/tool handoffs.
+
+The browser sidecar is started lazily on the first browser action and remains warm between calls. It is stopped with the Windows MCP service.
+
+### Brave profile and sign-in
+
+By default Playwright launches the installed Brave executable with a **separate persistent profile** in:
+
+```text
+%LOCALAPPDATA%\windows-mcp\playwright-brave-profile
+```
+
+This intentionally does not reuse or modify the user's everyday Brave profile. Sign in to X, Google, and other required websites once in the Playwright-controlled Brave window; that profile persists across Windows MCP restarts. Existing cookies and tabs from the everyday Brave profile are not automatically copied.
+
+To use a different Brave executable, set `PLAYWRIGHT_BROWSER_EXECUTABLE` in `.env`.
+
+An advanced optional mode can attach to a Brave browser started with a local Chrome DevTools Protocol endpoint by setting `PLAYWRIGHT_CDP_ENDPOINT`. Do not expose that debugging port through ngrok or the public internet: CDP grants full browser control. Leave this setting blank for the recommended dedicated-profile mode.
+
+### Install / update
+
+Requirements: Windows 10/11, Python 3.11+, and Node.js 20+.
+
+Run the normal setup script from the repository root:
+
+```powershell
+.\scripts\setup.ps1 -PublicUrl "https://win-mcp.pawatax.co.ke" -Port 5002
+```
+
+The setup verifies Node.js and warms the pinned `@playwright/mcp@0.0.88` npm package. The bridge uses the Python MCP SDK already installed by the project. The first browser use starts the sidecar and launches Brave; subsequent browser calls reuse it.
+
+### Remote browser tools
+
+| Tool | Purpose |
+| --- | --- |
+| `browser_status` | Check whether the Playwright sidecar is enabled/running and show the Brave profile mode |
+| `browser_navigate` / `browser_navigate_back` | Navigate directly to a URL or return to the previous page |
+| `browser_snapshot` | Read the current page's accessibility snapshot |
+| `browser_find` | Search page snapshot text without returning the whole page |
+| `browser_click` / `browser_hover` / `browser_drag` | Interact with page elements |
+| `browser_type` / `browser_fill_form` / `browser_select_option` | Fill and submit page fields |
+| `browser_wait_for` / `browser_press_key` | Wait for page state or send a page key |
+| `browser_tabs` | List, create, select, and close tabs |
+| `browser_workflow` | Batch up to 20 approved browser operations in one MCP call |
+
+The remote bridge exposes an explicit safe tool allowlist. It intentionally does **not** expose Playwright MCP's arbitrary-code execution tool (`browser_run_code_unsafe`), JavaScript evaluation, browser file upload/drop tools, or page-provided WebMCP tools. The ordinary Windows terminal tool remains separately available under the existing OAuth permissions.
+
+### Configuration
+
+The following optional settings are documented in `.env.example`:
+
+- `PLAYWRIGHT_MCP_ENABLED=true`
+- `PLAYWRIGHT_MCP_PACKAGE=@playwright/mcp@0.0.88`
+- `PLAYWRIGHT_BROWSER_EXECUTABLE=` (defaults to the installed Brave executable)
+- `PLAYWRIGHT_CDP_ENDPOINT=` (optional local-only CDP endpoint)
+- `PLAYWRIGHT_USER_DATA_DIR=` and `PLAYWRIGHT_OUTPUT_DIR=` (optional persistent directories)
+
+The browser automation tools are served through the same OAuth-protected Streamable HTTP MCP server and existing ngrok tunnel. Keep the server bound to localhost; do not add a second unauthenticated tunnel for Playwright.

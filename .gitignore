@@ -13,3 +13,6 @@ build/
 data/
 *.sqlite3
 *.jsonl
+_followup_/
+_followup_results.json
+_run_followup_tests.py

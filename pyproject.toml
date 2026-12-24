@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "windows-terminal-mcp"
-version = "0.3.0"
-description = "OAuth-protected local Windows PC terminal, filesystem, high-speed desktop GUI automation, and on-demand live preview MCP server"
+version = "0.4.0"
+description = "OAuth-protected local Windows PC terminal, filesystem, high-speed desktop GUI, Playwright browser automation, and live preview MCP server"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

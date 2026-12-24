@@ -27,6 +27,23 @@ if ([int]$parts[0] -lt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -lt 11)) 
 }
 Write-Host "    Found Python $pyVersion"
 
+Write-Host "==> Checking Node.js 20+ for Playwright MCP..." -ForegroundColor Cyan
+$nodeCommand = Get-Command node -ErrorAction SilentlyContinue
+if (-not $nodeCommand) {
+    throw "Node.js 20+ is required for the browser automation tools. Install the current Node.js LTS release and rerun setup."
+}
+$nodeVersion = & node -p "process.versions.node"
+if ($LASTEXITCODE -ne 0) { throw "Could not read the Node.js version." }
+$nodeMajor = [int]($nodeVersion.Split('.')[0])
+if ($nodeMajor -lt 20) { throw "Node.js 20+ is required (found $nodeVersion)." }
+Write-Host "    Found Node.js $nodeVersion"
+
+Write-Host "==> Warming the pinned Playwright MCP package cache..." -ForegroundColor Cyan
+& npx --yes @playwright/mcp@0.0.88 --version
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not download/verify @playwright/mcp@0.0.88. Check npm registry connectivity and retry."
+}
+
 $VenvDir = Join-Path $RepoRoot ".venv"
 if (-not (Test-Path $VenvDir)) {
     Write-Host "==> Creating virtual environment at $VenvDir..." -ForegroundColor Cyan
