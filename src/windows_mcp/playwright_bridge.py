@@ -151,7 +151,13 @@ class PlaywrightMCPBridge:
         )
 
     def status(self) -> dict[str, Any]:
-        mode = "cdp" if self.cdp_endpoint else "dedicated-brave-profile"
+        mode = (
+            "brave-extension"
+            if self.cdp_endpoint.startswith("extension://")
+            else "cdp"
+            if self.cdp_endpoint
+            else "dedicated-brave-profile"
+        )
         return {
             "enabled": self.enabled,
             "running": self._session is not None,
@@ -199,7 +205,12 @@ class PlaywrightMCPBridge:
             f"--output-dir={self.output_dir}",
         ]
         if self.cdp_endpoint:
-            args.append(f"--cdp-endpoint={self.cdp_endpoint}")
+            args.extend([
+                f"--cdp-endpoint={self.cdp_endpoint}",
+                "--cdp-timeout=90000",
+            ])
+            if self.cdp_endpoint.startswith("extension://"):
+                args.extend(["--session-name", "Windows MCP", "--session-color", "blue"])
         else:
             if not self.browser_executable or not self.browser_executable.is_file():
                 raise RuntimeError(

@@ -218,19 +218,17 @@ Use `browser_*` tools for websites and `win_*` tools for desktop-wide control:
 
 The browser sidecar is started lazily on the first browser action and remains warm between calls. It is stopped with the Windows MCP service.
 
-### Brave profile and sign-in
+### Existing Brave profile and sign-in
 
-By default Playwright launches the installed Brave executable with a **separate persistent profile** in:
+The recommended setup attaches to your **existing Brave profile and its already-open tabs** through the official Playwright Extension (v0.7.0). The extension is installed in the active Brave profile, so it reuses your existing cookies, sessions, and browser extensions rather than launching a second browser.
 
-```text
-%LOCALAPPDATA%\windows-mcp\playwright-brave-profile
-```
+Set `PLAYWRIGHT_CDP_ENDPOINT` to an `extension://chrome?executablePath=...` URL pointing at the installed Brave executable. The bridge starts the pinned Playwright MCP sidecar against that profile; it does not launch another browser or copy cookies. On the first connection, Brave opens an approval page where you select which existing tabs the Windows MCP client may control. The client can also open new tabs in the same Brave profile.
 
-This intentionally does not reuse or modify the user's everyday Brave profile. Sign in to X, Google, and other required websites once in the Playwright-controlled Brave window; that profile persists across Windows MCP restarts. Existing cookies and tabs from the everyday Brave profile are not automatically copied.
+The Playwright Extension requests `debugger`, `activeTab`, `tabs`, `tabGroups`, and `storage` permissions, plus access to website pages. Choose only the tabs you want the client to control; you can add more later from the extension's manager.
 
-To use a different Brave executable, set `PLAYWRIGHT_BROWSER_EXECUTABLE` in `.env`.
+If the extension is not installed or extension mode is disabled, the bridge can fall back to launching Brave with a separate persistent profile at `%LOCALAPPDATA%\\windows-mcp\\playwright-brave-profile`. That fallback does not reuse the everyday profile.
 
-An advanced optional mode can attach to a Brave browser started with a local Chrome DevTools Protocol endpoint by setting `PLAYWRIGHT_CDP_ENDPOINT`. Do not expose that debugging port through ngrok or the public internet: CDP grants full browser control. Leave this setting blank for the recommended dedicated-profile mode.
+Direct CDP is also supported with `PLAYWRIGHT_CDP_ENDPOINT=http://127.0.0.1:9222`, but the endpoint must remain localhost-only. Never expose CDP through ngrok or the public internet: it grants full browser control.
 
 ### Install / update
 
@@ -267,7 +265,7 @@ The following optional settings are documented in `.env.example`:
 - `PLAYWRIGHT_MCP_ENABLED=true`
 - `PLAYWRIGHT_MCP_PACKAGE=@playwright/mcp@0.0.88`
 - `PLAYWRIGHT_BROWSER_EXECUTABLE=` (defaults to the installed Brave executable)
-- `PLAYWRIGHT_CDP_ENDPOINT=` (optional local-only CDP endpoint)
+- `PLAYWRIGHT_CDP_ENDPOINT=` (recommended: extension URL for existing Brave; direct CDP must remain localhost-only)
 - `PLAYWRIGHT_USER_DATA_DIR=` and `PLAYWRIGHT_OUTPUT_DIR=` (optional persistent directories)
 
 The browser automation tools are served through the same OAuth-protected Streamable HTTP MCP server and existing ngrok tunnel. Keep the server bound to localhost; do not add a second unauthenticated tunnel for Playwright.

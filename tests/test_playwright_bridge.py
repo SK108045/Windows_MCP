@@ -45,6 +45,13 @@ def test_status_does_not_launch_browser():
     assert result["running"] is False
     assert result["browser_mode"] == "dedicated-brave-profile"
 
+def test_status_identifies_existing_brave_extension_mode():
+    bridge = PlaywrightMCPBridge(
+        enabled=True,
+        cdp_endpoint="extension://chrome?executablePath=C:/Brave/brave.exe",
+    )
+    assert bridge.status()["browser_mode"] == "brave-extension"
+
 
 def test_disabled_bridge_rejects_calls_before_start():
     bridge = PlaywrightMCPBridge(enabled=False)
