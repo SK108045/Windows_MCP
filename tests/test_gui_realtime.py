@@ -209,7 +209,7 @@ def test_window_element_cache_lookup_and_invalidation() -> None:
 # ---------------------------------------------------------------------------
 # Tool registration & Preview auth/lifecycle tests
 # ---------------------------------------------------------------------------
-def test_server_registers_all_21_tools() -> None:
+def test_server_registers_desktop_and_browser_tools() -> None:
     srv = build_server()
     tools = asyncio.run(srv.list_tools())
     names = {t.name for t in tools}
@@ -237,8 +237,29 @@ def test_server_registers_all_21_tools() -> None:
         "win_preview_control",
         "win_browser_action",
     }
+    expected_browser = {
+        "browser_status",
+        "browser_navigate",
+        "browser_navigate_back",
+        "browser_snapshot",
+        "browser_find",
+        "browser_click",
+        "browser_hover",
+        "browser_drag",
+        "browser_select_option",
+        "browser_type",
+        "browser_press_key",
+        "browser_fill_form",
+        "browser_wait_for",
+        "browser_handle_dialog",
+        "browser_tabs",
+        "browser_close",
+        "browser_resize",
+        "browser_workflow",
+    }
     assert expected.issubset(names)
-    assert len(names) == 22
+    assert expected_browser.issubset(names)
+    assert len(names) == 40
 
 
 def test_preview_manager_lifecycle_and_cookie() -> None:
