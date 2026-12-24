@@ -73,7 +73,10 @@ def _text_from_result(result: Any, *, limit: int) -> str:
         if isinstance(text, str) and text:
             parts.append(text)
         elif getattr(item, "type", "") == "image":
-            parts.append("[Image output omitted; use the desktop screenshot tool when visual inspection is required.]")
+            parts.append(
+                "[Image output omitted; use the desktop screenshot tool when visual "
+                "inspection is required.]"
+            )
     joined = "\n".join(parts)
     if len(joined) > limit:
         return joined[:limit] + "\n[output truncated]"
@@ -111,7 +114,7 @@ class PlaywrightMCPBridge:
         self._stderr_handle: Any = None
 
     @classmethod
-    def from_env(cls) -> "PlaywrightMCPBridge":
+    def from_env(cls) -> PlaywrightMCPBridge:
         data_dir = _default_data_dir()
         program_files = os.getenv("ProgramFiles", r"C:\Program Files")
         default_brave = (
@@ -164,7 +167,9 @@ class PlaywrightMCPBridge:
     def _server_parameters(self) -> StdioServerParameters:
         node = shutil.which("node") or shutil.which("node.exe")
         if not node:
-            raise RuntimeError("Node.js 20+ is required for Playwright MCP but was not found on PATH.")
+            raise RuntimeError(
+                "Node.js 20+ is required for Playwright MCP but was not found on PATH."
+            )
 
         node_path = Path(node)
         npx_cli = node_path.parent / "node_modules" / "npm" / "bin" / "npx-cli.js"
@@ -177,7 +182,8 @@ class PlaywrightMCPBridge:
             npx_cli = next((path for path in candidates if path.is_file()), npx_cli)
         if not npx_cli.is_file():
             raise RuntimeError(
-                "Could not locate npm's npx-cli.js beside Node.js. Repair the Node.js/npm installation."
+                "Could not locate npm's npx-cli.js beside Node.js. "
+                "Repair the Node.js/npm installation."
             )
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -220,7 +226,9 @@ class PlaywrightMCPBridge:
         if self._session is not None:
             return
         if not self.enabled:
-            raise RuntimeError("Playwright browser tools are disabled (PLAYWRIGHT_MCP_ENABLED=false).")
+            raise RuntimeError(
+                "Playwright browser tools are disabled (PLAYWRIGHT_MCP_ENABLED=false)."
+            )
 
         params = self._server_parameters()
         log_dir = self.data_dir / "logs"
@@ -260,21 +268,32 @@ class PlaywrightMCPBridge:
             try:
                 await asyncio.wait_for(stack.aclose(), timeout=10)
             except Exception:
-                logger.warning("Could not fully close failed Playwright MCP startup.", exc_info=True)
+                logger.warning(
+                    "Could not fully close failed Playwright MCP startup.",
+                    exc_info=True,
+                )
             if self._stderr_handle:
                 self._stderr_handle.close()
                 self._stderr_handle = None
             raise
 
-    async def _call_locked(self, tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _call_locked(
+        self, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         if tool_name not in PLAYWRIGHT_TOOL_ALLOWLIST:
-            raise ValueError(f"Playwright tool {tool_name!r} is not enabled by the Windows MCP bridge.")
+            raise ValueError(
+                f"Playwright tool {tool_name!r} is not enabled by the Windows MCP bridge."
+            )
         await self._start_locked()
         if tool_name not in self._available_tools:
             raise RuntimeError(f"Installed Playwright MCP does not provide {tool_name!r}.")
         assert self._session is not None
         result = await asyncio.wait_for(
-            self._session.call_tool(tool_name, arguments or {}, read_timeout_seconds=float(self.timeout_seconds)),
+            self._session.call_tool(
+                tool_name,
+                arguments or {},
+                read_timeout_seconds=float(self.timeout_seconds),
+            ),
             timeout=self.timeout_seconds + 5,
         )
         return {
@@ -308,7 +327,9 @@ class PlaywrightMCPBridge:
                 tool_name = str(step.get("tool", "")).strip()
                 arguments = step.get("arguments", {})
                 if tool_name not in PLAYWRIGHT_TOOL_ALLOWLIST:
-                    raise ValueError(f"Step {index} uses a disabled Playwright tool: {tool_name!r}.")
+                    raise ValueError(
+                        f"Step {index} uses a disabled Playwright tool: {tool_name!r}."
+                    )
                 if not isinstance(arguments, dict):
                     raise ValueError(f"Step {index} arguments must be an object.")
                 result = await self._call_locked(tool_name, arguments)
