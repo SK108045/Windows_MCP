@@ -39,7 +39,8 @@ What this does:
 1. Verifies Python 3.11+ and creates `.venv`.
 2. Installs `windows-terminal-mcp` and dev dependencies (`pytest`, `ruff`).
 3. Copies `.env.example` to `.env`, sets `MCP_PUBLIC_URL` / `MCP_ALLOWED_HOSTS` / `MCP_PORT`, and generates a random 32-byte `OAUTH_OWNER_PASSWORD`.
-4. Verifies Node.js 20+ and warms the pinned `@playwright/mcp@0.0.88` npm package.\n5. Runs `pytest` to verify OAuth, config, filesystem, process lifecycle, and Playwright bridge policy tests.
+4. Verifies Node.js 20+ and warms the pinned `@playwright/mcp@0.0.88` npm package.
+5. Runs `pytest` to verify OAuth, config, filesystem, process lifecycle, and Playwright bridge policy tests.
 
 > **Optional Sandboxing:** Edit `.env` and set `ALLOWED_ROOTS=C:\Users\<You>\Projects;D:\Code` to restrict file tools and `working_directory` to specific folders. Leave `ALLOWED_ROOTS=` empty for full access under your Windows user account.
 
