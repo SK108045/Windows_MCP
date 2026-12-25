@@ -10,6 +10,7 @@ from windows_mcp.playwright_bridge import (
     PLAYWRIGHT_TOOL_ALLOWLIST,
     PlaywrightMCPBridge,
     _playwright_subprocess_env,
+    _resolve_cached_playwright_cli,
     _text_from_result,
 )
 
@@ -161,3 +162,17 @@ def test_workflow_enforces_step_limit():
             await bridge.workflow(steps)
 
     asyncio.run(run())
+
+
+def test_resolve_cached_playwright_cli_matches_exact_version(tmp_path, monkeypatch):
+    pkg_dir = tmp_path / "npm-cache" / "_npx" / "abc123" / "node_modules" / "@playwright" / "mcp"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "package.json").write_text(
+        '{"name": "@playwright/mcp", "version": "0.0.88"}', encoding="utf-8"
+    )
+    cli_js = pkg_dir / "cli.js"
+    cli_js.write_text("// stub", encoding="utf-8")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    assert _resolve_cached_playwright_cli("@playwright/mcp@0.0.88") == cli_js
+    assert _resolve_cached_playwright_cli("@playwright/mcp@0.0.89") is None

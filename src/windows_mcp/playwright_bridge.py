@@ -66,6 +66,38 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _resolve_cached_playwright_cli(package: str) -> Path | None:
+    """Return a cached @playwright/mcp cli.js matching package to bypass npx startup."""
+    if not package.startswith("@playwright/mcp@"):
+        return None
+    wanted_version = package.split("@", 2)[-1].strip()
+    if not wanted_version:
+        return None
+    local_appdata = os.getenv("LOCALAPPDATA", "").strip()
+    if not local_appdata:
+        return None
+    npx_root = Path(local_appdata) / "npm-cache" / "_npx"
+    if not npx_root.is_dir():
+        return None
+    import json
+
+    candidates: list[tuple[float, Path]] = []
+    for pkg_json in npx_root.glob("*/node_modules/@playwright/mcp/package.json"):
+        cli_js = pkg_json.with_name("cli.js")
+        if not cli_js.is_file():
+            continue
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if data.get("name") == "@playwright/mcp" and data.get("version") == wanted_version:
+            candidates.append((cli_js.stat().st_mtime, cli_js))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
 def _playwright_subprocess_env() -> dict[str, str]:
     """Prefer IPv4 loopback for the extension relay used by the local browser."""
     env = os.environ.copy()
@@ -193,25 +225,28 @@ class PlaywrightMCPBridge:
             )
 
         node_path = Path(node)
-        npx_cli = node_path.parent / "node_modules" / "npm" / "bin" / "npx-cli.js"
-        if not npx_cli.is_file():
-            appdata = Path(os.getenv("APPDATA", str(Path.home() / "AppData" / "Roaming")))
-            candidates = [
-                appdata / "npm" / "node_modules" / "npm" / "bin" / "npx-cli.js",
-                appdata / "node_modules" / "npm" / "bin" / "npx-cli.js",
-            ]
-            npx_cli = next((path for path in candidates if path.is_file()), npx_cli)
-        if not npx_cli.is_file():
-            raise RuntimeError(
-                "Could not locate npm's npx-cli.js beside Node.js. "
-                "Repair the Node.js/npm installation."
-            )
+        cached_cli = _resolve_cached_playwright_cli(self.package)
+        if cached_cli is not None:
+            launch_args = [str(cached_cli)]
+        else:
+            npx_cli = node_path.parent / "node_modules" / "npm" / "bin" / "npx-cli.js"
+            if not npx_cli.is_file():
+                appdata = Path(os.getenv("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+                candidates = [
+                    appdata / "npm" / "node_modules" / "npm" / "bin" / "npx-cli.js",
+                    appdata / "node_modules" / "npm" / "bin" / "npx-cli.js",
+                ]
+                npx_cli = next((path for path in candidates if path.is_file()), npx_cli)
+            if not npx_cli.is_file():
+                raise RuntimeError(
+                    "Could not locate npm's npx-cli.js beside Node.js. "
+                    "Repair the Node.js/npm installation."
+                )
+            launch_args = [str(npx_cli), "--yes", self.package]
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         args = [
-            str(npx_cli),
-            "--yes",
-            self.package,
+            *launch_args,
             "--no-webmcp",
             "--timeout-action=6000",
             "--timeout-navigation=45000",
