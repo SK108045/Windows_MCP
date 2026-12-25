@@ -9,12 +9,25 @@ from windows_mcp.playwright_bridge import (
     PLAYWRIGHT_MCP_PACKAGE,
     PLAYWRIGHT_TOOL_ALLOWLIST,
     PlaywrightMCPBridge,
+    _playwright_subprocess_env,
     _text_from_result,
 )
 
 
 def test_playwright_package_is_pinned():
     assert PLAYWRIGHT_MCP_PACKAGE == "@playwright/mcp@0.0.88"
+
+
+def test_playwright_subprocess_prefers_ipv4_for_extension_relay(monkeypatch):
+    monkeypatch.setenv("NODE_OPTIONS", "--trace-warnings")
+    env = _playwright_subprocess_env()
+    assert env["NODE_OPTIONS"] == "--trace-warnings --dns-result-order=ipv4first"
+
+
+def test_playwright_subprocess_does_not_duplicate_ipv4_option(monkeypatch):
+    monkeypatch.setenv("NODE_OPTIONS", "--dns-result-order=ipv4first --trace-warnings")
+    env = _playwright_subprocess_env()
+    assert env["NODE_OPTIONS"].count("--dns-result-order=ipv4first") == 1
 
 
 def test_remote_allowlist_excludes_arbitrary_execution_and_uploads():
@@ -51,6 +64,39 @@ def test_status_identifies_existing_brave_extension_mode():
         cdp_endpoint="extension://chrome?executablePath=C:/Brave/brave.exe",
     )
     assert bridge.status()["browser_mode"] == "brave-extension"
+
+
+def test_lifespan_start_keeps_the_bridge_managed_outside_request_scopes(monkeypatch):
+    bridge = PlaywrightMCPBridge()
+
+    async def fake_start_locked():
+        bridge._session = object()
+        bridge._available_tools = {"browser_navigate", "browser_snapshot"}
+
+    monkeypatch.setattr(bridge, "_start_locked", fake_start_locked)
+    asyncio.run(bridge.start())
+
+    assert bridge._startup_managed is True
+    assert bridge.status()["running"] is True
+
+
+def test_failed_lifespan_start_does_not_retry_inside_a_tool_request(monkeypatch):
+    bridge = PlaywrightMCPBridge()
+
+    async def fail_start_locked():
+        raise OSError("relay startup failed")
+
+    monkeypatch.setattr(bridge, "_start_locked", fail_start_locked)
+
+    async def run():
+        with pytest.raises(OSError, match="relay startup failed"):
+            await bridge.start()
+        with pytest.raises(RuntimeError, match="service lifespan"):
+            await bridge.call("browser_navigate", {"url": "https://example.com"})
+
+    asyncio.run(run())
+    assert bridge._startup_managed is True
+    assert "relay startup failed" in bridge._startup_error
 
 
 def test_disabled_bridge_rejects_calls_before_start():

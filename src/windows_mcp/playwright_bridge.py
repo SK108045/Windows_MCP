@@ -66,6 +66,16 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _playwright_subprocess_env() -> dict[str, str]:
+    """Prefer IPv4 loopback for the extension relay used by the local browser."""
+    env = os.environ.copy()
+    options = env.get("NODE_OPTIONS", "").strip()
+    required_option = "--dns-result-order=ipv4first"
+    if required_option not in options.split():
+        env["NODE_OPTIONS"] = f"{options} {required_option}".strip()
+    return env
+
+
 def _text_from_result(result: Any, *, limit: int) -> str:
     parts: list[str] = []
     for item in getattr(result, "content", []) or []:
@@ -112,6 +122,11 @@ class PlaywrightMCPBridge:
         self._available_tools: set[str] = set()
         self._started_at: float | None = None
         self._stderr_handle: Any = None
+        # The MCP stdio client's AnyIO task group must be entered and exited by
+        # the same long-lived ASGI lifespan task. Starting it in a tool request
+        # would outlive that request's cancel scope and tear down the relay.
+        self._startup_managed = False
+        self._startup_error: str | None = None
 
     @classmethod
     def from_env(cls) -> PlaywrightMCPBridge:
@@ -228,6 +243,7 @@ class PlaywrightMCPBridge:
         return StdioServerParameters(
             command=str(node_path),
             args=args,
+            env=_playwright_subprocess_env(),
             cwd=str(Path(__file__).resolve().parents[2]),
             encoding="utf-8",
             encoding_error_handler="replace",
@@ -269,6 +285,7 @@ class PlaywrightMCPBridge:
             self._session = session
             self._available_tools = available & PLAYWRIGHT_TOOL_ALLOWLIST
             self._started_at = time.monotonic()
+            self._startup_error = None
             logger.info(
                 "Playwright MCP %s ready; %d safe browser tools available (Brave mode=%s).",
                 self.package,
@@ -288,6 +305,16 @@ class PlaywrightMCPBridge:
                 self._stderr_handle = None
             raise
 
+    async def start(self) -> None:
+        """Start the persistent stdio client from the owning ASGI lifespan."""
+        async with self._lock:
+            self._startup_managed = True
+            try:
+                await self._start_locked()
+            except Exception as exc:
+                self._startup_error = f"{type(exc).__name__}: {exc}"
+                raise
+
     async def _call_locked(
         self, tool_name: str, arguments: dict[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -295,7 +322,14 @@ class PlaywrightMCPBridge:
             raise ValueError(
                 f"Playwright tool {tool_name!r} is not enabled by the Windows MCP bridge."
             )
-        await self._start_locked()
+        if self._session is None:
+            if self._startup_managed:
+                detail = f" ({self._startup_error})" if self._startup_error else ""
+                raise RuntimeError(
+                    "Playwright MCP did not start under the Windows MCP service lifespan"
+                    f"{detail}. Restart the Windows MCP service to retry startup."
+                )
+            await self._start_locked()
         if tool_name not in self._available_tools:
             raise RuntimeError(f"Installed Playwright MCP does not provide {tool_name!r}.")
         assert self._session is not None
@@ -373,6 +407,9 @@ class PlaywrightMCPBridge:
             self._session = None
             self._stack = None
             self._available_tools.clear()
+            self._startup_managed = False
+            self._startup_error = None
+            self._started_at = None
             if session is not None:
                 try:
                     await asyncio.wait_for(session.call_tool("browser_close", {}), timeout=8)

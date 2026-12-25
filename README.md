@@ -198,6 +198,8 @@ Run locally via `python scripts/benchmark_gui.py --mode after`:
 
 ### Troubleshooting
 - **New tools not showing in Gemini Enterprise:** Open your Windows MCP connector settings in Gemini Enterprise and refresh/enable the newly exposed `win_*` tools.
+- **Playwright extension shows a WebSocket error or browser tools time out:** Confirm the Playwright Extension is enabled in the same Brave profile, open the connection approval page, scroll until **Allow** is visible, and approve only the intended tabs. The relay uses IPv4 loopback. Do not repeatedly restart the service while a connection approval is pending; complete the approval first.
+- **Playwright sidecar failed during service startup:** Check `%LOCALAPPDATA%\windows-mcp\logs\` for the startup exception. The bridge is started by the ASGI lifespan, so a failed lifespan startup is not retried inside a browser request; correct the startup problem and restart the Windows MCP service once.
 - **Hidden Background Mode:** Scheduled Tasks launch windowless via `.venv\Scripts\pythonw.exe scripts\run-hidden.pyw server` (and `ngrok`). Logs live in `%LOCALAPPDATA%\windows-mcp\logs\`.
 - **Emergency Stop:** Slam your mouse to the top-left corner `(0, 0)` or move your mouse/press a key during any `win_run_sequence` run to immediately halt automation.
 
@@ -216,15 +218,15 @@ Use `browser_*` tools for websites and `win_*` tools for desktop-wide control:
 - `browser_tabs` manages tabs without keyboard shortcuts.
 - `browser_workflow` runs up to 20 browser actions sequentially inside one remote MCP tool call, reducing network round trips and model/tool handoffs.
 
-The browser sidecar is started lazily on the first browser action and remains warm between calls. It is stopped with the Windows MCP service.
+The browser sidecar starts once during the Windows MCP ASGI application lifespan and remains warm between calls. Its stdio transport is owned by that long-lived lifespan task (not an individual browser request), which keeps AnyIO cancellation scopes and the extension WebSocket relay alive across tool calls. The bridge shuts down with the Windows MCP service.
 
 ### Existing Brave profile and sign-in
 
 The recommended setup attaches to your **existing Brave profile and its already-open tabs** through the official Playwright Extension (v0.7.0). The extension is installed in the active Brave profile, so it reuses your existing cookies, sessions, and browser extensions rather than launching a second browser.
 
-Set `PLAYWRIGHT_CDP_ENDPOINT` to an `extension://chrome?executablePath=...` URL pointing at the installed Brave executable. The bridge starts the pinned Playwright MCP sidecar against that profile; it does not launch another browser or copy cookies. On the first connection, Brave opens an approval page where you select which existing tabs the Windows MCP client may control. The client can also open new tabs in the same Brave profile.
+Set `PLAYWRIGHT_CDP_ENDPOINT` to an `extension://chrome?executablePath=...` URL pointing at the installed Brave executable. The bridge starts the pinned Playwright MCP sidecar against that profile; it does not launch another browser or copy cookies. On the first connection, Brave opens an approval page where you select which existing tabs the Windows MCP client may control. Scroll the approval page when needed so the **Allow** button is visible, then approve only the tabs you intend to share. Approving with no tabs selected can replace the connection page with a blank tab; that is expected. The client can also open new tabs in the same Brave profile.
 
-The Playwright Extension requests `debugger`, `activeTab`, `tabs`, `tabGroups`, and `storage` permissions, plus access to website pages. Choose only the tabs you want the client to control; you can add more later from the extension's manager.
+The Playwright Extension requests `debugger`, `activeTab`, `tabs`, `tabGroups`, and `storage` permissions, plus access to website pages. Choose only the tabs you want the client to control; you can add more later from the extension's manager. For the local extension relay, the bridge adds `--dns-result-order=ipv4first` to the Playwright Node.js subprocess environment so the relay resolves to IPv4 loopback (`127.0.0.1`) instead of an unreachable IPv6 loopback address.
 
 If the extension is not installed or extension mode is disabled, the bridge can fall back to launching Brave with a separate persistent profile at `%LOCALAPPDATA%\\windows-mcp\\playwright-brave-profile`. That fallback does not reuse the everyday profile.
 
